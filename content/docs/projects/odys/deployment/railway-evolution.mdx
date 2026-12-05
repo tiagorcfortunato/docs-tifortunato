@@ -1,61 +1,64 @@
 ---
-title: Railway Evolution API Deployment
-description: "Railway for Evolution API: Docker image, local file storage"
+title: "Railway Deployment"
+description: "Railway for Evolution API: Docker image, separate Postgres"
 ---
 
-# Railway Evolution API Deployment
+# Railway Deployment
 
-This document delves into the deployment strategy for the Evolution API, a critical component of Odys's WhatsApp integration, specifically when hosted on Railway. We'll explore the `docker-compose.evolution.yml` configuration, understanding the rationale behind its structural choices, the trade-offs made, and opportunities for future enhancements. The Evolution API serves as the self-hosted gateway for all WhatsApp communications, enabling Odys to interact with clients and professionals through a single managed WhatsApp number.
+Deploying the WhatsApp messaging layer requires isolating long-running socket states from serverless application instances. Odys achieves this by separating the Next.js runtime on Vercel from the Evolution API service hosted on Railway, backed by its own dedicated database and cache infrastructure.
 
 ## Overview
 
-The `evolution-api` service is deployed as a standalone Docker container on Railway, leveraging a pre-built Docker image `atendai/evolution-api:v1.8.2`. This architectural decision isolates the WhatsApp messaging infrastructure from the main Odys application, which is hosted on Vercel. A key characteristic of this particular deployment is its self-contained nature regarding state management: the Evolution API is configured to store its internal data, such as WhatsApp session information, directly on the container's filesystem. This local persistence is managed through a dedicated Docker volume named `evolution_data`, ensuring that session data survives container restarts. This setup explicitly disables external database and Redis connections for the Evolution API itself, as indicated by `DATABASE_ENABLED: "false"` and `REDIS_ENABLED: "false"`.
+The self-hosted WhatsApp integration runs as a multi-container stack inside a single Docker network (`evolution-net`). The deployment configuration (`docker-compose.evolution.yml`) coordinates three distinct runtime services: a dedicated PostgreSQL instance (`postgres`) using image `postgres:15`, a Redis cache layer (`redis`) running `redis:7-alpine`, and the core messaging engine (`evolution-api`) powered by `evoapicloud/evolution-api:v2.3.7`. 
 
-## Evolution API Service Configuration
+Isolating the messaging database (`evolution`) from the main Supabase application schema prevents connection pool saturation and isolates persistent session credentials required by the WhatsApp Web protocol.
 
-The `docker-compose.evolution.yml` file defines the `evolution-api` service with several specific configurations:
+## Infrastructure Architecture
 
-The service is named `evolution-api` and uses the `atendai/evolution-api:v1.8.2` Docker image. This version pinning ensures consistent deployments and avoids unexpected changes from newer image versions. The `restart: unless-stopped` policy ensures the service automatically recovers from failures or host reboots, maintaining continuous WhatsApp availability.
+The deployment topology relies on strict container health checks and dependencies. The `evolution-api` service delays startup until the database health check (`pg_isready -U evolution`) returns successfully, ensuring schema availability before Baileys session handshakes begin.
 
-The service exposes port `8080` externally, mapping it to the container's internal port `8080`, making the API accessible to the main Odys application.
+```yaml
+services:
+  postgres:
+    image: postgres:15
+    container_name: evolution-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: evolution
+      POSTGRES_PASSWORD: odys-pg-2026
+      POSTGRES_DB: evolution
+    volumes:
+      - evolution_pg:/var/lib/postgresql/data
+    networks:
+      - evolution-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U evolution"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+```
 
-### Environment Variables
-
-A comprehensive set of environment variables dictates the Evolution API's behavior:
-
--   `SERVER_URL: "http://localhost:8080"`: This variable defines the public URL of the API. In a local development context, `localhost` is appropriate. For a production Railway deployment, this would typically be the internal or external URL provided by Railway for the service.
--   `AUTHENTICATION_TYPE: "apikey"`, `AUTHENTICATION_API_KEY: "odys-local-key-2026"`, `AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES: "true"`: These settings enable API key-based authentication, providing a simple yet effective security layer for interactions with the Evolution API. The `AUTHENTICATION_API_KEY` acts as a shared secret between the Odys application and the Evolution API.
--   `DATABASE_ENABLED: "false"`, `REDIS_ENABLED: "false"`: These are crucial settings. They instruct the Evolution API to *not* use an external database or Redis instance for its internal state management. Instead, it relies on local file storage within the container, which is then persisted via a Docker volume.
--   `LOG_LEVEL: "ERROR"`, `LOG_COLOR: "true"`, `LOG_BAILEYS: "error"`: These variables configure the logging behavior, focusing on error-level messages to keep logs concise and actionable.
--   `DEL_INSTANCE: "false"`, `CONFIG_SESSION_PHONE_CLIENT: "Odys"`, `CONFIG_SESSION_PHONE_NAME: "Chrome"`: These control specific operational aspects of the WhatsApp instances managed by the API, such as how sessions are identified.
--   `WEBHOOK_GLOBAL_ENABLED: "false"`: This setting globally disables webhooks. Instead of a blanket activation, webhooks are enabled on a per-instance basis via an API call to `POST {EVOLUTION_API_URL}/webhook/set/{INSTANCE}`. This allows Odys to precisely control which WhatsApp instances send events, typically configuring `events: ["MESSAGES_UPSERT"]` to push incoming messages to the `POST /api/whatsapp/webhook` endpoint in the main Odys application.
-
-### Data Persistence
-
-The `evolution_data` named volume is mounted to `/evolution/instances` inside the container. This is where the Evolution API stores its critical WhatsApp session data. By using a named volume, this data persists even if the `evolution-api` container is stopped, removed, or updated, ensuring that the WhatsApp session does not need to be re-established frequently.
+Persistence is managed via Docker volumes (`evolution_pg` and `evolution_redis`), protecting active WhatsApp sessions and device pairings from container termination or restarts. Redis handles ephemeral session caching, connection state tokens, and rate-limiting coordination for the API.
 
 ## Design Decisions
 
-The deployment of the Evolution API on Railway, as configured in `docker-compose.evolution.yml`, reflects several deliberate design choices:
+**Why a separate PostgreSQL database?**
+Coupling the Evolution API database directly to the main application schema introduces migration lock risks and shared connection exhaustion. By isolating the `evolution` database inside its own volume (`evolution_pg`), message history and internal Baileys tokens remain decoupled from core SaaS operational models like `appointments` or `professionals`.
 
--   **Decoupled WhatsApp Integration:** By running Evolution API as a separate service, Odys isolates the complexities and potential instabilities of WhatsApp Web-based communication. This separation allows independent scaling, updates, and troubleshooting of the messaging layer without impacting the core application. The `README.md` explicitly states "Hosting (WhatsApp): Railway," reinforcing this architectural split.
--   **Simplified State Management for Evolution API:** The decision to set `DATABASE_ENABLED: "false"` and `REDIS_ENABLED: "false"` means the Evolution API uses its default local file storage for session data. This simplifies the deployment by not requiring an additional external database connection *specifically for Evolution API's internal operations*. The `evolution_data` volume ensures this local state is persistent across container lifecycles.
--   **API Key Security:** Using `AUTHENTICATION_TYPE: "apikey"` provides a straightforward and effective mechanism to secure the Evolution API endpoints, ensuring that only authorized services (like the main Odys application) can interact with it.
--   **Granular Webhook Control:** Disabling `WEBHOOK_GLOBAL_ENABLED` and opting for per-instance webhook activation (`POST {EVOLUTION_API_URL}/webhook/set/{INSTANCE}`) offers fine-grained control. This is particularly useful in a multi-tenant system where different WhatsApp instances might require different webhook configurations or event subscriptions, aligning with the "one managed line" approach described in the `README.md`.
--   **Docker-centric Deployment:** Railway's strong support for Docker containers makes it an ideal platform for hosting self-contained services like the Evolution API. The `docker-compose.evolution.yml` file provides a clear, declarative way to define and manage the service's lifecycle.
+**Why disable global webhooks?**
+The configuration explicitly sets `WEBHOOK_GLOBAL_ENABLED: "false"`. Global webhooks route every incoming socket event indiscriminately, creating noise and security overhead. By disabling this globally, endpoints can be explicitly configured per instance through the API, directing incoming interactions straight to `POST /api/whatsapp/webhook`.
 
-## Potential Improvements
+**Why local Redis over in-memory storage?**
+Running `CACHE_REDIS_ENABLED: "true"` with `CACHE_LOCAL_ENABLED: "false"` forces multi-replica synchronization through Redis. If the container restarts or scales horizontally, session state remains intact within `evolution_redis`.
 
-While the current setup is functional, several areas could be considered for future enhancements:
+## Potential improvements
 
-1.  **Externalize Evolution API's Internal State:** The current configuration relies on local file storage for Evolution API's internal state, persisted via the `evolution_data` volume. For enhanced resilience, high availability, or horizontal scaling of the Evolution API itself, its internal state could be migrated to a dedicated external database (e.g., a small PostgreSQL instance or a Redis service). This would make the `evolution-api` containers truly stateless, allowing them to be easily scaled out or moved between hosts without data loss, and would involve changing `DATABASE_ENABLED` or `REDIS_ENABLED` to `"true"` and providing connection details.
-2.  **Dynamic `SERVER_URL` Configuration:** The `SERVER_URL` is currently set to `"http://localhost:8080"`. In a production Railway environment, this should ideally be dynamically configured to reflect the actual public or internal network address of the `evolution-api` service. This prevents potential issues where the Evolution API might need to refer to its own public endpoint for certain operations, and ensures correct callback URLs if the API itself initiates external requests.
-3.  **Refine Webhook Event Granularity:** The `README.md` mentions that webhooks are configured for `events: ["MESSAGES_UPSERT"]`. While this captures all incoming messages, if the Evolution API supports more specific event types (e.g., `MESSAGE_RECEIVED`, `MESSAGE_SENT`, `MESSAGE_STATUS_UPDATE`), configuring only the strictly necessary events could reduce the volume of webhook traffic and the processing load on the `POST /api/whatsapp/webhook` endpoint in the main Odys application. This would require consulting the Evolution API documentation for available event types.
-4.  **Automated Docker Image Updates:** The `evolution-api` service uses a pinned Docker image version, `atendai/evolution-api:v1.8.2`. While good for stability, a strategy for regularly updating this image to incorporate bug fixes, security patches, and new features from the Evolution API project would be beneficial. This could involve setting up automated checks for new stable releases or defining a clear manual update process.
+- **Environment secret separation:** Hardcoded authentication keys like `AUTHENTICATION_API_KEY: "odys-local-key-2026"` and database passwords inside `docker-compose.evolution.yml` should be extracted into platform-managed secret variables (e.g., Railway environment variables) to prevent credential exposure in version control.
+- **Health check monitoring for Redis:** While `postgres` defines a strict `healthcheck` block with `pg_isready`, the `redis` service lacks a corresponding health command. Adding a `redis-cli ping` health check would allow `evolution-api` to condition its startup on Redis readiness just as it does for PostgreSQL.
+- **Image tag pinning:** The `evolution-api` container relies on a floating tag version (`evoapicloud/evolution-api:v2.3.7`). Pinning to an immutable digest or managing upgrades through a controlled CI pipeline prevents unexpected upstream breaking changes during container restarts.
 
 ## References
 
--   `deployment/railway-evolution.mdx`
--   `src/lib/whatsapp.ts`
--   `src/app/api/whatsapp/webhook/route.ts`
--   `README.md`
+- `docker-compose.evolution.yml`
+- `src/lib/whatsapp.ts`
+- `src/app/api/whatsapp/webhook/route.ts`

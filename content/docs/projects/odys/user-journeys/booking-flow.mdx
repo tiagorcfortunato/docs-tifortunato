@@ -1,87 +1,64 @@
 ---
-title: Booking Flow
-description: The customer journey from discovering a professional to confirming an appointment, including slot selection, data submission, and conflict resolution.
+title: "Booking Flow"
+description: "Customer booking journey from landing page to slot selection, overlap checking, and final confirmation."
 ---
 
-The booking flow is a core interaction within Odys, enabling customers to discover and schedule appointments with professionals. This process is designed to be intuitive for the client while providing professionals with the necessary tools to manage their schedules efficiently. It encompasses the initial display of a professional's profile, the interactive selection of an available time slot, the submission of client details, and the server-side logic that validates and records the appointment.
+# Booking Flow
+
+The customer booking journey in `odys` bridges public-facing discovery with strict backend validation. When a client visits a professional page at `src/app/p/[slug]/page.tsx`, they interact with `BookingWidget` (`src/app/p/[slug]/booking-widget.tsx`) to inspect slot availability, submit their details, and trigger transactional database writes through the API endpoint at `src/app/api/booking/route.ts`.
 
 ## Overview
 
-The customer booking journey begins on a public profile page, typically accessed via a unique slug, such as `/p/[slug]`. This page, rendered by `src/app/p/[slug]/page.tsx`, serves as the entry point, displaying the professional's details, reviews, and an interactive `BookingWidget`.
+The booking process relies on a core schema involving 11 tables, notably `professionals`, `availability`, `appointments`, and `clients`. The system must balance open access for prospective clients with protection against bot spam, race conditions, and unauthorized data exposure. Rate limiting is enforced via `src/lib/ratelimit.ts` using Upstash Redis, capping booking route submissions at 5 requests per 10 minutes per IP (`rl:booking`).
 
-The `BookingWidget`, a client-side component, orchestrates the slot selection process. It communicates with the `/api/booking` API route to fetch real-time availability and existing appointments for a given professional and date. Once a slot is chosen and client details are provided, the widget dispatches a `POST` request to the same `/api/booking` endpoint. This server-side handler then performs critical validations, including rate limiting, plan limit checks, and an atomic conflict check, before attempting to create or update client records and insert the new appointment into the database.
+## Landing and Slot Availability
 
-Upon successful booking, the system triggers various notifications—WhatsApp messages, emails, and in-app notifications—to both the client and the professional, ensuring all parties are informed. The `appointments` table, with its 13 columns, is central to storing these scheduled sessions, tracking their `status` and `paymentStatus`.
+The client experience begins on the professional landing page (`src/app/p/[slug]/page.tsx`). The server component fetches professional records and evaluates whether the current visitor is the owner, pre-filling client data if an authenticated user exists in Supabase. 
 
-## Professional Profile and Initial Display
+When the user selects a date in the `BookingWidget`, an asynchronous `GET` request hits `/api/booking?slug=...&date=...`. The route selects strictly necessary columns (`id` and `sessionDuration`) from the `professionals` table rather than selecting all columns, preventing data leaks of sensitive fields like `email`, `phone`, `userId`, `plan`, `trialEndsAt`, `stripeCustomerId`, and `stripeSubscriptionId`.
 
-A customer first encounters a professional through their dedicated public page, handled by `src/app/p/[slug]/page.tsx`. This page dynamically fetches the professional's information from the `professionals` table, which contains 24 columns, including `name`, `profession`, `bio`, `avatarUrl`, `sessionDuration`, and `sessionPrice`. The `slug` column, being unique, is used to identify the specific professional.
+The API concurrently retrieves weekly availability rules from the `availability` table and existing non-rejected, non-cancelled appointments from the `appointments` table for that specific day. The utility function `generateSlots` in `src/lib/slots.ts` processes these rules, filtering out past times and checking intervals against existing appointment bounds (`startsAt` and `endsAt`) to build valid time slots grouped into morning, afternoon, and evening categories.
 
-The page also retrieves associated `reviews` from the `reviews` table, joining with the `clients` table to display client names alongside their ratings and comments. Related professionals, sharing the same `profession`, are also fetched and displayed, offering alternative options to the customer. For logged-in users, the system checks if the visitor is the professional themselves (`isOwner`) or an existing client, pre-filling the booking form with known client data from the `clients` table if available.
+## Submission and Conflict Verification
 
-## Slot Selection and Availability
+Once a client selects a slot and submits their information via the form step in `BookingWidget`, a `POST` request is sent to `/api/booking`. 
 
-The interactive core of the booking experience is the `BookingWidget` (`src/app/p/[slug]/booking-widget.tsx`). This client-side component presents a calendar for date selection and then dynamically loads available time slots.
+The backend enforces a rate limit using `getBookingLimiter()` and validates incoming payloads with the Zod schema `bookingSchema`. To mitigate bot submissions, a hidden honeypot field (`website`) is inspected; if populated, the server returns a fake success response after a response-time floor of 250 milliseconds (`respondAfterFloor`). This floor also blunts timing oracles that might otherwise allow attackers to distinguish between known and unknown client phone numbers based on query execution duration.
 
-When a date is selected, the widget makes a `GET` request to `/api/booking`. This API route queries the database for two key pieces of information:
-1.  **Availability Rules**: It fetches the professional's defined working hours from the `availability` table, which specifies `dayOfWeek`, `startTime`, and `endTime`.
-2.  **Existing Appointments**: It retrieves all confirmed or pending appointments for the selected professional and date from the `appointments` table, excluding those with `status` "rejected" or "cancelled".
+The system evaluates plan limits from `src/lib/stripe.ts` and `effectivePlan` from `src/lib/plan-guard`, checking whether the professional has reached their monthly appointment or client limits. 
 
-The `generateSlots` utility function (`src/lib/slots.ts`) then takes these rules and existing appointments to compute the actual available time slots. It iterates through potential start times, considering the professional's `sessionDuration`, and filters out any slots that are in the past, overlap with existing bookings, or fall outside the defined availability rules. The resulting slots are then grouped into "morning," "afternoon," and "evening" for a user-friendly display in the widget.
+## Concurrency and Database Transactions
 
-## Booking Submission
+To prevent double-booking from simultaneous submissions, the appointment creation uses a PostgreSQL serializable transaction (`db.transaction` with `isolationLevel: "serializable"`). Inside the transaction:
+1. It queries for conflicting appointments where status is not `"rejected"` or `"cancelled"`, checking whether any existing appointment overlaps with the requested `startDate` and `endDate`.
+2. It upserts the client record into the `clients` table using either `phone` or `email`.
+3. It inserts a new record into the `appointments` table with a status determined by `professional.autoConfirm` (`"confirmed"` or `"pending_confirmation"`).
 
-Once a client selects a slot and fills in their details, the `BookingWidget` sends a `POST` request to `/api/booking`. This endpoint is a critical server-side component responsible for processing and validating the booking.
+If a phantom read or concurrency conflict occurs, Postgres throws SQLSTATE `40001` or the code catches the custom `"SLOT_TAKEN"` error, returning a `409` HTTP status with a user-facing message.
 
-The process begins with a rate limit check using `getBookingLimiter()`, which allows for 5 booking attempts per IP address every 10 minutes, preventing abuse. A subtle but important detail is the `respondAfterFloor` function, which introduces a minimum response time of 250ms. This measure helps mitigate timing attacks, where an attacker might try to infer information about existing client records based on slight differences in response times between database lookups and insertions.
+## Notifications and Telemetry
 
-The incoming data is rigorously validated using `zod` against the `bookingSchema`, ensuring fields like `slug`, `startsAt`, `clientName`, and `clientPhone` meet the required criteria. A "honeypot" field, `website`, is included in the form and schema; if this hidden field is populated, the request is silently dropped, effectively thwarting naive bots without alerting them to the trap.
+Upon successful appointment creation, the route inserts a notification into the `notifications` table for the professional's `userId`. Depending on whether `professional.autoConfirm` is true, it dispatches WhatsApp templates via `sendWhatsApp` (such as `msgBookingConfirmed`, `msgBookingConfirmedReceipt`, or `msgBookingRequest`) and email alerts via `sendBookingRequestEmailToProfessional`. Funnel metrics are captured using `capture` and `setOnce` from `src/lib/analytics`.
 
-Before creating the appointment, the system checks the professional's plan limits. The `effectivePlan` function determines the active plan, and if limits are in place (e.g., `clients` or `appointmentsPerMonth`), the system verifies that the professional has not exceeded them. If a new client would push the professional over their client limit, the booking is rejected unless the client already exists. Similarly, if the professional has reached their monthly appointment limit, the booking is denied.
-
-The core of the booking logic resides within a database transaction with `isolationLevel: "serializable"`. This is a crucial design choice to prevent race conditions. Inside this transaction:
-1.  **Conflict Check**: The system first checks for any overlapping appointments for the professional within the proposed `startsAt` and `endsAt` times, excluding "rejected" or "cancelled" appointments. If a conflict is found, the transaction is rolled back, and a `SLOT_TAKEN` error is thrown, resulting in a `409 Conflict` response.
-2.  **Client Upsert**: The system attempts to find an existing client record in the `clients` table using the provided `clientPhone` or `clientEmail` (if available) for the specific professional. If a client is found, their `email` is updated if it was previously null. If no client is found, a new record is inserted into the `clients` table.
-3.  **Appointment Insertion**: Finally, a new appointment is inserted into the `appointments` table, linking it to the professional and client. The `status` is set to "confirmed" if the professional has `autoConfirm` enabled, otherwise it defaults to "pending_confirmation". The `paymentStatus` is initially set to "none".
-
-Following a successful booking, a series of notifications are dispatched:
-*   An in-app notification is created in the `notifications` table for the professional.
-*   A WhatsApp message (`msgBookingRequest`) is sent to the professional's `phone`.
-*   An email (`sendBookingRequestEmailToProfessional`) is sent to the professional's `email` if available.
-
-Analytics events, `booking_received_server` and `first_booking_at`, are captured using Posthog, attributing the booking to the professional's `id`. The response to the client is a simple `success: true`, intentionally omitting sensitive appointment details to maintain privacy and prevent information leakage.
-
-## Appointment Management
-
-While the initial booking is handled by `/api/booking`, the subsequent management of appointments (e.g., confirming, rejecting, cancelling, marking as paid or completed) is managed through the `/api/appointments/[id]` API route. This `PATCH` endpoint allows authenticated users (either the professional or the client, depending on the action) to update an appointment's `status` or `paymentStatus`. This separation of concerns ensures that the initial booking process is streamlined, while post-booking actions are handled by a dedicated, permission-controlled endpoint.
+Later lifecycle changes, such as confirming, rejecting, or canceling bookings, are handled through the patch route at `src/app/api/appointments/[id]/route.ts`.
 
 ## Design Decisions
 
-Several key design decisions shape the booking flow:
-
-*   **Data Minimization in GET Requests**: The `GET /api/booking` endpoint, which fetches availability, explicitly selects only `id` and `sessionDuration` from the `professionals` table. This was a deliberate choice to prevent the accidental leakage of sensitive professional data (like `email`, `phone`, `userId`, `plan`, `trialEndsAt`, `stripeCustomerId`, `stripeSubscriptionId`) to unauthenticated visitors, which was a vulnerability in a previous iteration. The `BookingWidget` already receives `sessionDuration` as a prop, making the `sessionDuration` fetch in the API redundant, but the `id` is still necessary for subsequent queries.
-
-*   **Atomic Transaction for Booking POST**: The `POST /api/booking` endpoint wraps the conflict check, client upsert, and appointment insertion in a Drizzle `transaction` with `isolationLevel: "serializable"`. This is critical for data integrity. Without it, two simultaneous booking requests for the same slot could both pass an initial conflict check and then both attempt to insert, leading to double-bookings. The serializable isolation level forces the database to detect and prevent such "phantom reads," ensuring only one booking succeeds for a given slot.
-
-*   **Honeypot and Response-Time Floor for Spam/Security**: The inclusion of a hidden `website` field (honeypot) in the `bookingSchema` and its server-side check is an effective, low-cost measure against automated spam bots. By returning a `200 OK` with `success: true` for bot submissions, the system avoids signaling to the bot that the field is a trap. The `respondAfterFloor` function, which delays the response to a minimum of 250ms, further enhances security by blunting timing attacks. This prevents attackers from distinguishing between existing and non-existing client records based on minute differences in database query times.
-
-*   **Client Upsert Logic**: The booking `POST` intelligently handles client records. It first attempts to find an existing client associated with the professional using either `clientPhone` or `clientEmail`. If found, it updates the client's email if it was previously null. If no matching client exists, a new client record is created. This prevents duplicate client entries and maintains a clean client list for the professional.
-
-*   **Decoupled Notifications**: The system uses a "fire-and-forget" approach for sending WhatsApp messages and emails (`.catch(console.warn)`). This design ensures that a failure in a notification service does not prevent a successful booking from being recorded. While this prioritizes booking completion, it means notification failures are logged but not retried automatically within this flow.
+- **Serializable Transactions**: Choosing strict isolation over optimistic locking eliminates race conditions during peak booking windows, trading raw write throughput for absolute scheduling integrity.
+- **Honeypot Interception**: Invisible form fields trap automated scrapers without introducing friction or CAPTCHA challenges for legitimate users.
+- **Response-Time Flooring**: Enforcing a minimum execution duration neutralizes timing side-channel attacks against client database existence checks.
 
 ## Potential Improvements
 
-1.  **Redundant `sessionDuration` Fetch**: The `BookingWidget` (`src/app/p/[slug]/booking-widget.tsx`) already receives `sessionDuration` as a prop from `src/app/p/[slug]/page.tsx`. However, the `GET /api/booking` route still queries the `professionals` table to fetch `sessionDuration` again. The `BookingWidget` could pass its `sessionDuration` prop directly to the `generateSlots` function, eliminating the need for the API to fetch it, thereby reducing database load and API response time.
-
-2.  **Integrated Payment Processing**: The `appointments` table includes `paymentStatus` and `stripePaymentIntentId`, and the `BookingWidget` displays `PixQR` for immediate payment. However, the `POST /api/booking` currently sets `paymentStatus: "none"`. This suggests that actual payment capture (e.g., via Stripe or confirming a Pix payment) is not directly integrated into the initial booking submission. An improvement would be to integrate a payment intent creation or confirmation step within the booking transaction, updating `paymentStatus` to "pending" or "authorized" and storing `stripePaymentIntentId` immediately, rather than relying on an out-of-band process.
-
-3.  **Robust Notification Delivery**: The current notification sending (`sendWhatsApp`, `sendBookingRequestEmailToProfessional`) uses `.catch(console.warn)`, which means notification failures are logged but not retried. For critical notifications, such as booking confirmations, implementing a dedicated queueing system (e.g., using a message broker or a simple database table for pending notifications) with retry logic would significantly improve reliability and ensure messages are eventually delivered, even if external services are temporarily unavailable.
+1. **Transaction Retry Logic**: In `src/app/api/booking/route.ts`, when a serializable conflict throws SQLSTATE `40001`, the transaction fails immediately with a `409` response. Implementing automatic retries for transient serialization failures could improve conversion rates during high-traffic intervals.
+2. **Timezone Normalization**: The slot generation utilities and date parsers use local client or server environments. Explicitly passing IANA timezones alongside the `slug` and `date` parameters in `src/lib/slots.ts` would eliminate edge cases for clients booking across geographic regions.
+3. **Optimistic UI Updates**: The `BookingWidget` component in `src/app/p/[slug]/booking-widget.tsx` awaits network round-trips for slot generation and submission without local UI caching, which can introduce perceived latency on slow mobile connections.
 
 ## References
 
-*   `src/app/api/booking/route.ts`
-*   `src/app/p/[slug]/page.tsx`
-*   `src/app/p/[slug]/booking-widget.tsx`
-*   `src/lib/slots.ts`
-*   `src/lib/ratelimit.ts`
-*   `src/app/api/appointments/[id]/route.ts`
+- `src/app/api/booking/route.ts`
+- `src/app/p/[slug]/page.tsx`
+- `src/app/p/[slug]/booking-widget.tsx`
+- `src/lib/slots.ts`
+- `src/lib/ratelimit.ts`
+- `src/app/api/appointments/[id]/route.ts`

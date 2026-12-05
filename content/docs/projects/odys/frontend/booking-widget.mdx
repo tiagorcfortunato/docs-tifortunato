@@ -1,39 +1,48 @@
 ---
-title: "Booking Widget Internals"
-description: "3-step state machine, react-hook-form, slot computation"
+title: "Booking Widget"
+description: "Internals of the Odys public professional booking widget: 3-step state machine, client validation, and deterministic slot computation."
 ---
 
-# Booking Widget Internals
+# Booking Widget
 
-The booking widget is the core client-facing component for scheduling appointments in Odys. It orchestrates user interaction, form validation, time slot generation, and backend communication—all within a streamlined, three-step flow. Understanding its internals reveals how Odys balances usability, performance, and spam resistance in a real-world scheduling context.
+The public booking experience in Odys is anchored by `src/app/p/[slug]/page.tsx` and driven interactively through `src/app/p/[slug]/booking-widget.tsx`. Visitors landing on a professional's page evaluate bio metrics, check location cards, and step through a client-side booking sequence that queries server-computed availability via `src/lib/slots.ts`.
 
 ## Overview
 
-The widget is a React Client Component powered by `react-hook-form` and `zod` for form management and validation. It integrates with a backend API (`/api/booking`) to fetch availability and submit bookings, leveraging the `availability`, `professionals`, and `appointments` database tables. The state machine drives the UX through three phases: picking a date and time, entering client details, and displaying success. Slot computation happens client-side using rules derived from the `availability` table and existing `appointments`, ensuring real-time responsiveness.
+The booking workflow bridges static server-side rendering for public SEO with client-side state transitions. When a request hits `/api/booking`, the server verifies the professional record from the `professionals` table (which tracks 32 distinct attributes spanning contact details, session pricing, and geographic coordinates). Authenticated visitors are automatically identified against the `clients` table, pre-filling their name, phone, and email parameters into the form state.
 
-## State Machine and User Flow
+```
+[ Calendar Pick ] ──(select slot)──> [ Client Form ] ──(POST /api/booking)──> [ Success / PixQR ]
+```
 
-The widget uses a simple but effective state machine with three states: `"pick"`, `"form"`, and `"success"`. This pattern keeps the UI focused and reduces cognitive load. The transition from date selection to form submission is gated by `selectedDate` and `selectedSlot`, ensuring data integrity before proceeding. The success screen not only confirms the booking but also conditionally renders a Pix QR code for immediate payment, based on `paymentType` and `pixKey`—a key feature for Brazil’s financial landscape.
+## State Machine and Navigation
 
-## Slot Generation and Availability Logic
+The `BookingWidget` component manages a 3-step state machine via the `step` hook: `pick`, `form`, and `success`. 
 
-Slot computation is handled by `generateSlots` in `src/lib/slots.ts`, a pure function that takes a date, availability rules, existing appointments, and session duration. It generates time slots in `HH:mm` format, skipping those in the past or conflicting with existing appointments. The logic respects `sessionDuration` from the `professionals` table and uses `availability.startTime` and `endTime` to define the working window. This client-side approach reduces server load and enables instant feedback when users navigate the calendar. Additionally, the calendar UI itself prevents selection of past dates via the `disabled` prop (`src/app/p/[slug]/booking-widget.tsx:204`), ensuring users cannot even attempt to pick a historical day.
+In the `pick` phase, users select a calendar date through the `Calendar` component. Changing the date triggers an `useEffect` hook that fetches availability rules and conflicting bookings from `/api/booking`. The server payload is evaluated by `generateSlots` inside `src/lib/slots.ts`, which iterates through the professional's `AvailabilityRule` definitions for that day of the week, steps forward by `sessionDuration` increments, and filters out slots that have already passed or overlap with entries in `existingAppointments`.
+
+Once a time slot is chosen, the user transitions to the `form` phase. Input validation is enforced by `clientSchema` using `zod` and `@hookform/resolvers/zod`, checking minimum length requirements for names and phone numbers. A hidden honeypot input field (`website`) is embedded in the form; naive bots filling every field trigger silent rejection on the server side without disrupting legitimate users.
+
+## Post-Booking and Conversion
+
+Upon successful submission via `POST /api/booking`, PostHog captures a `booking_created` analytics event logging the professional slug, day of the week, hour, and login status. 
+
+The view then transitions to the `success` state. If the professional has configured a Pix payment key (`pixKey`) and a non-after payment type (`paymentType`), the `PixQR` component renders the calculated payment amount based on `sessionPrice` and `paymentPercentage`. Visitors who are not logged in are presented with an account creation call-to-action utilizing pre-filled query parameters pointing to `/register`.
 
 ## Design Decisions
 
-The use of a honeypot field (`website`) in the form is a lightweight anti-bot measure—simple yet effective. By positioning it off-screen and dropping submissions server-side if filled, it avoids CAPTCHA friction. The two-column layout on larger screens (`grid-cols-1 md:grid-cols-2`) prioritizes the calendar and slots, aligning with user goals. Grouping slots into morning, afternoon, and evening improves scannability, even though it’s not required by the data model.
+- **Client-Side Slot Generation and Caching:** Availability rules and existing appointments are fetched dynamically per selected date rather than pre-rendered. This trade-off keeps the calendar responsive for high-volume professionals without bloating initial HTML payloads, while delegating heavy timezone and interval math to `date-fns` utilities in `src/lib/slots.ts`.
+- **Honeypot over CAPTCHA:** To preserve conversion rates on public booking pages, invisible form fields (`website`) replace intrusive CAPTCHAs. Automated scrapers filling hidden inputs are dropped silently, keeping the user journey frictionless.
+- **Pre-fill Integration for Authenticated Clients:** By querying the `clients` table when a Supabase session is active (`user.id === clients.userId`), returning clients skip manual data entry entirely, reducing drop-off during the checkout funnel.
 
-## Potential Improvements
+## Potential improvements
 
-1. **`BookingWidget` — Avoid re-fetching slots on every render**: The `useEffect` in `BookingWidget` correctly fetches slots when `selectedDate` changes. While `slug` and `sessionDuration` are static props and included in the dependency array, they do not cause unnecessary re-execution of the effect.
-
-2. **`generateSlots` — Cache or memoize results**: Since `generateSlots` is called on every date change and performs array filtering and date math, it could benefit from memoization, especially on low-end devices. Caching by `date.toISOString()` and `sessionDuration` would prevent recomputation when users toggle back and forth.
-
-3. **`SlotButton` — Accessibility enhancement**: The time buttons lack `aria-pressed` or role attributes. Adding `aria-pressed={selected}` would improve screen reader experience, making it clear which slot is selected without relying solely on visual cues.
+- **Debounce Date Selection:** In `src/app/p/[slug]/booking-widget.tsx`, rapidly clicking through calendar dates fires un-aborted `fetch` requests inside `useEffect`. Adding an AbortController signal to cancel stale requests prevents race conditions when fetching slot data from `/api/booking`.
+- **Timezone Normalization:** Slot generation in `src/lib/slots.ts` relies on local device time via `new Date()`. Explicitly handling professional timezone offsets stored alongside `professionals` data would prevent booking mismatches for clients traveling across regions.
+- **Error Boundary around Pix Generation:** The `PixQR` component renders conditionally based on `paymentType` and `pixKey`. Wrapping the QR generation block in a localized React error boundary would protect the success screen from rendering failures if malformed keys are passed from the database.
 
 ## References
 
-- `src/app/p/[slug]/booking-widget.tsx`
 - `src/app/p/[slug]/page.tsx`
+- `src/app/p/[slug]/booking-widget.tsx`
 - `src/lib/slots.ts`
-- `src/lib/db/schema.ts` (for `availability`, `appointments`, `professionals`)
