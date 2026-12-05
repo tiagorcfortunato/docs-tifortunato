@@ -1,106 +1,79 @@
 ---
-title: Booking API
-description: Internals of the booking GET and POST endpoints for scheduling appointments.
+title: "Booking API"
+description: "Booking GET + POST endpoint internals and request lifecycle"
 ---
 
 # Booking API
 
-The `/api/booking` endpoint serves as the central hub for managing appointment scheduling within Odys. It exposes both `GET` and `POST` methods, allowing clients to query a professional's availability and to submit new appointment requests. This API is critical for the core functionality of the platform, connecting clients with professionals and orchestrating the initial steps of the service delivery workflow.
+The booking endpoint powers public scheduling for `odys`, handling slot availability retrieval through `GET /api/booking` and appointment creation through `POST /api/booking`. Located at `src/app/api/booking/route.ts`, this route acts as the bridge between unauthenticated client traffic on public booking pages and internal PostgreSQL tables managed via Drizzle ORM (`^0.45.2`).
 
 ## Overview
 
-This API route, defined in `src/app/api/booking/route.ts`, orchestrates the complex logic required for appointment management. The `GET` request provides a read-only view of a professional's schedule, combining their defined availability rules with existing appointments to show what slots are open. The `POST` request handles the creation of new appointments, involving several steps: input validation, bot detection, professional lookup, plan limit checks, client upsertion, atomic appointment creation, and multi-channel notifications.
+Public booking traffic requires strict isolation and guardrails to prevent data leaks, race conditions, and denial of service. The application defines a rate limit for booking requests using a limit of `5` requests per `10 m` window under the prefix `rl:booking`. The database schema contains `11` tables, with `professionals`, `availability`, `clients`, `appointments`, and `notifications` actively participating in the booking request lifecycle. Plan enforcement relies on tier definitions where `free`, `basic` (`39` currency units, `STRIPE_BASIC_PRICE_ID`), `pro` (`79` currency units, `STRIPE_PRO_PRICE_ID`), and `premium` (`149` currency units, `STRIPE_PREMIUM_PRICE_ID`) govern monthly client and appointment capacities.
 
-The system interacts with several Drizzle ORM-managed tables:
-*   `professionals`: To retrieve professional details like `sessionDuration`, `autoConfirm`, `plan`, and contact information for notifications.
-*   `availability`: To fetch the professional's weekly working hours.
-*   `appointments`: To check for existing bookings and to insert new ones.
-*   `clients`: To manage client records, either by finding an existing client or creating a new one.
-*   `notifications`: To send in-app alerts to professionals about new bookings.
+## GET /api/booking Lifecycle
 
-## GET Request: Fetching Availability
+The `GET` handler expects a `slug` and a `date` query parameter. Omitting either returns a `400` status via JSON. 
 
-The `GET` method for `/api/booking` allows any visitor to query a professional's available slots for a specific date. It expects two URL search parameters: `slug` to identify the professional and `date` to specify the day for which availability is requested.
+To prevent sensitive leakage, the query deliberately restricts projection on the `professionals` table. Earlier iterations executed broad queries that exposed `email`, `phone`, `userId`, `plan`, `trialEndsAt`, `stripeCustomerId`, and `stripeSubscriptionId` to anonymous visitors. The current query restricts selection strictly to `professionals.id` and `professionals.sessionDuration`.
 
-Upon receiving a request, the system first validates these parameters, returning a `400` status if they are missing. It then queries the `professionals` table using the provided `slug`. A crucial design choice here is the explicit selection of only the `id` and `sessionDuration` columns. This was a deliberate security enhancement; an earlier version returned all columns (`SELECT *`), which inadvertently exposed sensitive professional data like `email`, `phone`, `userId`, `plan`, `trialEndsAt`, `stripeCustomerId`, and `stripeSubscriptionId` to unauthenticated users. By limiting the selection, the API now only exposes the minimum necessary information for scheduling, preventing data leakage. If no professional is found, a `404` error is returned.
+Once the professional record is retrieved, the endpoint queries the `availability` and `appointments` tables in parallel using `Promise.all`. Availability rules supply weekly constraints (`dayOfWeek`, `startTime`, `endTime`), while existing appointments within `startOfDay` and `endOfDay` limits are filtered using `notInArray(appointments.status, ["rejected", "cancelled"])` to project occupied time blocks.
 
-Once the professional is identified, the API performs two concurrent database queries using `Promise.all` for efficiency:
-1.  It fetches all `availability` rules for the professional, which define their regular working hours for each `dayOfWeek`, specified by `startTime` and `endTime`.
-2.  It retrieves all existing `appointments` for that professional within the requested `date`'s `dayStart` and `dayEnd`. Importantly, it filters out appointments with `status` of `rejected` or `cancelled`, as these slots are effectively free.
+## POST /api/booking Lifecycle
 
-The response combines these `rules` and `existingAppointments`, allowing the frontend to calculate and display the actual available time slots to the client. Any unexpected errors during this process are caught and handled by the `serverError` utility, returning a generic `500` status.
+The `POST` route begins by evaluating the booking rate limiter via `getBookingLimiter().limit(getIp(req))`. If exceeded, it triggers `tooManyRequests()`. 
 
-## POST Request: Creating a Booking
+Incoming payloads undergo validation against `bookingSchema` using `zod`. The schema enforces string constraints on `slug`, `startsAt`, `clientName`, and `clientPhone`, while `clientEmail` and `website` remain optional. The `website` field acts as a honeypot trap: if populated by a bot, the endpoint returns a fake-success `{ success: true }` response without querying the database.
 
-The `POST` method to `/api/booking` is responsible for creating new appointments. This is a more complex operation, involving several layers of validation, business logic, and side effects.
+Plan limits are evaluated through `effectivePlan` and `PLANS`. If a professional's tier restricts total clients or monthly appointments, the endpoint queries current counts from the `clients` and `appointments` tables. Exceeding these bounds blocks the insertion with a `403` status, unless an existing client matches the incoming phone number.
 
-### Rate Limiting and Timing Oracle Mitigation
+## Concurrency and Transactions
 
-Before processing the request, a rate limit is applied using `getBookingLimiter`. This helps prevent abuse and ensures fair usage of the API. If the limit is exceeded, a `429 Too Many Requests` response is returned.
+Appointment creation requires protecting against double-booking when multiple clients submit requests for the same slot simultaneously. The code wraps conflict checking, client upsertion, and appointment insertion inside `db.transaction` with a `serializable` isolation level.
 
-A subtle but important security measure is the `respondAfterFloor` function. This introduces a minimum response time of 250ms for all `POST` requests. This design choice aims to blunt a potential "timing oracle" attack. Without it, an attacker could submit booking requests with various client phone numbers and emails, and by precisely timing the responses, infer whether a given client already exists in the database for that professional. The transaction is inherently faster when a client row exists (a `SELECT` followed by an `UPDATE`) than when it doesn't (a `SELECT` followed by an `INSERT`). By flooring the response time, this timing difference becomes negligible compared to network jitter, making such an attack impractical without noticeably degrading the user experience for legitimate users.
+```typescript
+appointment = await db.transaction(async (tx) => {
+  const conflict = await tx
+    .select({ id: appointments.id })
+    .from(appointments)
+    .where(
+      and(
+        eq(appointments.professionalId, professional.id),
+        notInArray(appointments.status, ["rejected", "cancelled"]),
+        lt(appointments.startsAt, endDate),
+        gt(appointments.endsAt, startDate)
+      )
+    )
+    .limit(1)
 
-### Input Validation and Honeypot
+  if (conflict.length > 0) throw new Error("SLOT_TAKEN")
+  // ... client upsert and appointment insert
+}, { isolationLevel: "serializable" })
+```
 
-The incoming request body is validated against the `bookingSchema` using Zod. This schema ensures that `slug`, `startsAt`, `clientName`, and `clientPhone` are present and correctly formatted. `clientEmail` is optional.
+If a phantom read or concurrent overlap occurs, PostgreSQL raises SQLSTATE `40001` or throws `SLOT_TAKEN`, which the catch block intercepts to return a `409` conflict response.
 
-A clever bot detection mechanism is implemented using a `website` field in the schema. This field is intended to be a "honeypot" – a hidden form field that only automated bots would typically fill. If the `website` field is present and non-empty in the submission, the API immediately returns a fake success response (`{ success: true }`) with a `200 OK` status, without ever touching the database. This makes the bot believe its submission was successful, preventing it from learning that the field is a trap and discouraging further attempts.
+## Notifications and Analytics
 
-### Professional Lookup and Plan Limits
+Post-insertion, the system dispatches multi-channel alerts depending on `professional.autoConfirm`. A new row is inserted into the `notifications` table for the professional's user account. If confirmed instantly, WhatsApp notifications (`msgBookingConfirmed`, `msgBookingConfirmedReceipt`) go out to both client and professional; otherwise, a pending booking request notification (`msgBookingRequest`) is sent. Email notifications via `sendBookingRequestEmailToProfessional` fire asynchronously if an email address is present.
 
-After validation, the professional is retrieved from the `professionals` table using the `slug`. If not found, a `404` is returned.
+Analytics tracking records a `booking_received_server` event via `capture` and stamps `first_booking_at` via `setOnce` using `professional.id` as the distinct identifier.
 
-Next, the system checks if the professional's current plan imposes any limits on clients or appointments. The `effectivePlan` utility determines the professional's active plan (considering `trialEndsAt`), and `PLANS` provides the associated limits.
-*   If `plan.limits.clients` is not `Infinity`, the system counts existing clients for the professional. If the `clientCount` exceeds the limit and the incoming `clientPhone` does not match an existing client, a `403 Forbidden` error is returned.
-*   Similarly, if `plan.limits.appointmentsPerMonth` is not `Infinity`, the system counts appointments within the current month. If `monthlyCount` exceeds the limit, a `403 Forbidden` error is returned.
+## Design Decisions
 
-### Atomic Appointment Creation
-
-The core logic for creating the appointment is wrapped in a Drizzle ORM `transaction` with `isolationLevel: "serializable"`. This is a critical design choice for data integrity. In a highly concurrent environment, multiple clients might attempt to book the same time slot simultaneously. Without a serializable transaction, both requests could pass an initial conflict check and then both attempt to insert an appointment, leading to a double-booking.
-
-The serializable transaction ensures that:
-1.  **Conflict Check**: Inside the transaction, the system first checks the `appointments` table for any existing appointments that would overlap with the proposed `startDate` and `endDate` for the professional, excluding `rejected` or `cancelled` appointments. If a conflict is found, it throws a custom `SLOT_TAKEN` error.
-2.  **Client Upsert**: The system then attempts to find an existing client for the professional based on `clientPhone` or `clientEmail`. If a client is found, their record is updated (e.g., if an email was provided but missing from the existing record). If no client is found, a new entry is inserted into the `clients` table.
-3.  **Appointment Insert**: Finally, a new appointment is inserted into the `appointments` table, linking it to the professional and client. The `status` is set to `confirmed` if `professional.autoConfirm` is true, otherwise `pending_confirmation`. The `paymentStatus` defaults to `none`.
-
-If the `SLOT_TAKEN` error is thrown, or if the database detects a serialization failure (SQLSTATE `40001`), the transaction is rolled back, and the API returns a `409 Conflict` response, informing the user that the slot was just taken.
-
-### Notifications and Analytics
-
-After a successful booking, several side effects are triggered:
-*   An entry is inserted into the `notifications` table to alert the professional within the application.
-*   A WhatsApp message is sent to the professional's `phone` using the `msgBookingRequest` template, providing details of the new booking. This is handled asynchronously to avoid blocking the response.
-*   If the professional has an `email` configured, an email notification is sent via `sendBookingRequestEmailToProfessional`, also asynchronously.
-
-Finally, analytics events are captured using `capture` and `setOnce`. The `booking_received_server` event tracks each booking, attributing it to the `professional.id`. The `setOnce` event records the `first_booking_at` timestamp for the professional, which is useful for funnel analysis without needing to re-query the database for this specific metric.
-
-The `POST` request concludes by returning an equalized success response (`{ success: true }`) after the response-time floor, intentionally omitting any details about the newly created appointment to prevent information leakage that could aid attackers.
-
-## Design decisions
-
-The design of the booking API reflects a careful balance between functionality, security, and performance:
-
-*   **Security by Default**: The `GET` endpoint's explicit column selection (`id`, `sessionDuration`) for `professionals` is a direct response to a potential data leakage vulnerability, prioritizing privacy. Similarly, the `POST` endpoint incorporates a `respondAfterFloor` mechanism to mitigate timing oracle attacks and a `website` honeypot field for bot detection, demonstrating a proactive approach to security.
-*   **Data Integrity with Transactions**: The use of a Drizzle `transaction` with `isolationLevel: "serializable"` for the `POST` request is fundamental. It ensures that concurrent booking attempts for the same slot are correctly handled, preventing double-bookings and maintaining the consistency of the `appointments` table. This is a trade-off for potentially higher latency during peak concurrency but is essential for correctness.
-*   **User Experience through Clear Feedback**: The API provides specific error messages for common scenarios like invalid parameters (`400`), professional not found (`404`), plan limits exceeded (`403`), and slot conflicts (`409`). This allows the frontend to give meaningful feedback to the user.
-*   **Multi-channel Notifications**: By sending notifications via in-app alerts, WhatsApp, and email, the system aims to ensure professionals are promptly informed of new bookings, catering to different communication preferences and increasing reliability.
-*   **Analytics for Business Insights**: Integrating `capture` and `setOnce` analytics events directly into the booking flow provides valuable data for understanding professional engagement, conversion funnels, and overall platform usage.
+- **Response-Time Floor:** A timing oracle mitigation (`respondAfterFloor`) enforces a minimum `250ms` execution window on `POST /api/booking`. This prevents attackers from timing database execution differences to enumerate whether a phone number belongs to an existing client.
+- **Serializable Isolation:** PostgreSQL transactions run at `serializable` level to eliminate race conditions around overlapping session intervals without relying on explicit table locks.
+- **Data Minimization on GET:** Projection in `GET /api/booking` is restricted solely to session duration and professional identifier, blocking information disclosure vectors present in broad record selections.
 
 ## Potential improvements
 
-1.  **Availability Time Representation**: The `availability` table stores `startTime` and `endTime` as `text` columns. While functional, using a dedicated `time` type (if supported by the database and Drizzle) or storing times as integer minutes from midnight could simplify time-based calculations, comparisons, and prevent potential parsing issues or inconsistencies. This would make the logic for determining available slots in the `GET` request more robust and less prone to errors.
-2.  **Client Upsert Logic Refinement**: In the `POST` request, the client upsert logic uses `or(...clientConditions)` to find an existing client by `phone` OR `email`. If a client exists with a phone number but a different email is provided, the existing client's email is updated. This might not always be the desired behavior, especially if `email` is intended to be a unique identifier for a distinct client. A more explicit strategy, such as prioritizing `phone` as the primary unique identifier for upsert, or requiring a `userId` for logged-in clients, could prevent unintended client record merging.
-3.  **Internationalization of Date/Time Formats**: The `POST` endpoint hardcodes date and time formatting for notifications using `toLocaleDateString("pt-BR")` and `toLocaleTimeString("pt-BR")`. This assumes all professionals and clients prefer Brazilian Portuguese locale. For a global platform, these formats should be configurable based on the professional's or client's locale settings, or a standardized, locale-agnostic format should be used for internal messages.
-4.  **Granular Error Handling**: The `serverError` utility provides a generic `500` response for unexpected errors. While useful as a catch-all, more specific error types or codes could be returned for certain known failure modes (e.g., external API failures for WhatsApp/email, database connection issues). This would allow for more targeted error handling on the client side and better observability for debugging.
+- **Centralize WhatsApp Error Handling:** In `src/app/api/booking/route.ts`, multiple `.catch()` blocks handle WhatsApp dispatch failures with inline `console.warn` statements. Extracting these handlers into a dedicated notification wrapper would streamline error logging consistency across channels.
+- **Type Safety for Plan Keys:** The plan lookup expression `PLANS[active as keyof typeof PLANS]` relies on type assertions. Typing `active` explicitly against the keys of `PLANS` exported from `@/lib/stripe` would eliminate the cast.
+- **Configurable Timing Floor:** The `250ms` delay threshold inside `respondAfterFloor` is hardcoded as a local closure variable. Moving this constant to an environment variable or shared configuration file would simplify test environment adjustments.
 
 ## References
 
-*   `src/app/api/booking/route.ts`
-*   `src/lib/db/schema.ts`
-*   `src/lib/whatsapp.ts`
-*   `src/lib/stripe.ts`
-*   `src/lib/plan-guard.ts`
-*   `src/lib/email.ts`
-*   `src/lib/ratelimit.ts`
-*   `src/lib/api.ts`
-*   `src/lib/analytics.ts`
+- `src/app/api/booking/route.ts`
+- `src/lib/db/schema.ts`
+- `src/lib/stripe.ts`
+- `src/lib/whatsapp.ts`

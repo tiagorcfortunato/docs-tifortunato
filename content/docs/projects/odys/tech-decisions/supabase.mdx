@@ -1,56 +1,54 @@
 ---
-title: Supabase
-description: Why Supabase (Postgres + Auth + Storage)
+title: "Supabase"
+description: "Why Supabase (Postgres + Auth + Storage)"
 ---
 
 # Supabase
 
-Odys relies on Supabase as a foundational backend-as-a-service platform, providing a PostgreSQL database, authentication services, and file storage capabilities. This integrated approach simplifies infrastructure management and accelerates development by offering a suite of essential backend features out of the box. The project uses the `@supabase/ssr` package, version `^0.10.2`, and the core `@supabase/supabase-js` library, version `^2.100.1`, to interact with these services across both server and client environments within the Next.js application.
+The integration of Supabase within `odys` bridges the gap between state management, user authentication, and server-side operations. Built around Next.js version `16.2.4`, the application relies on `@supabase/ssr` version `0.10.2` and `@supabase/supabase-js` version `2.100.1` to maintain session continuity across client and server boundaries while pairing Supabase Auth with a direct PostgreSQL connection driven by Drizzle ORM (`^0.45.2`), drizzle-kit (`^0.31.10`), and the `postgres` driver (`^3.4.9`).
 
 ## Overview
 
-Supabase serves as the central data store and identity provider for Odys. Its PostgreSQL database hosts all application data, structured across 10 distinct tables. These tables manage core entities such as `professionals`, `clients`, `appointments`, `messages`, and `reviews`. Each table is meticulously defined, with `id` columns typically serving as `uuid` primary keys, often with default values.
+The database architecture underpinning `odys` consists of 11 distinct tables (`professionals`, `availability`, `clients`, `client_notes`, `recurring_schedules`, `appointments`, `messages`, `follows`, `reviews`, `notifications`, and `agent_metrics`). While Supabase handles authentication and authorization token propagation, data mutations and queries execute through Drizzle against the Postgres instance. This dual approach grants access to Supabase's ecosystem—such as SSR cookie helpers and storage utilities—while retaining the type-safety and query composition benefits of a dedicated query builder.
 
-For instance, the `professionals` table, with its 24 columns, includes a `userId` column of type `text` which is both non-nullable and unique, directly linking a professional's profile to a Supabase authentication user. Similarly, the `clients` table, with 8 columns, also features a `userId` column, though it is nullable, indicating that not all clients are required to have a direct Supabase user account. Many tables, such as `availability`, `clients`, `clientNotes`, `recurringSchedules`, `appointments`, `messages`, `follows`, and `reviews`, establish foreign key relationships back to the `professionals` table via a `professionalId` column. A notable design choice is the consistent application of `ON DELETE CASCADE` for these `professionalId` foreign keys, ensuring that when a professional's record is removed, all associated data (like their availability, clients, or appointments) is automatically cleaned up. However, the `appointments.recurringScheduleId` column, while referencing `recurring_schedules`, does not have `ON DELETE CASCADE`, implying that individual appointments persist even if their originating recurring schedule is deleted.
+## Client Architecture
 
-Beyond the database, Supabase Auth handles user registration, login, and session management. This is crucial for distinguishing between `professionals` and their `clients`, and for securing access to specific data. Supabase Storage is utilized for managing user-uploaded files, such as `avatarUrl` for both `professionals` and `clients`, and `fileUrl` for attachments within `messages`.
+The server-side Supabase client initialization in `src/lib/supabase/server.ts` uses Next.js dynamic `cookies()` from `next/headers` to read and write cookies within Server Actions and API routes. The helper calls `createServerClient` using `process.env.NEXT_PUBLIC_SUPABASE_URL` and `process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY`, wrapping cookie manipulation inside a `try/catch` block to handle edge cases where cookie modifications occur outside active request contexts.
 
-## Database Integration
+Conversely, the browser-side initialization in `src/lib/supabase/client.ts` introduces a lazy evaluation pattern via a JavaScript `Proxy`. Because static page generation during `next-build` evaluates client modules when environment variables like `NEXT_PUBLIC_SUPABASE_URL` might be absent (such as in supply-chain mitigation environments where CI strips secrets), calling `createBrowserClient` immediately at module load time would crash the build process. The custom `createClient()` function returns a Proxy wrapping an uninitialized client, deferring the real `createBrowserClient` instantiation until the first property access, such as `.auth`.
 
-While Supabase provides the underlying PostgreSQL database, Odys interacts with it through Drizzle ORM, specifically using `drizzle-orm` version `^0.45.2`. Drizzle allows for defining the database schema in TypeScript, providing strong type safety and a more idiomatic way to construct queries compared to raw SQL or Supabase's client-side query builders. The project uses `drizzle-kit` for schema generation and migrations, as evidenced by the `db:generate` and `db:migrate` scripts in `package.json`. This abstraction layer enhances developer experience and reduces the likelihood of runtime database errors.
+```typescript
+export function createClient(): SupabaseBrowserClient {
+  let real: SupabaseBrowserClient | null = null
+  return new Proxy({} as SupabaseBrowserClient, {
+    get(_, prop) {
+      if (!real) {
+        real = createBrowserClient(
+          process.env.NEXT_PUBLIC_SUPABASE_URL!,
+          process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+        )
+      }
+      const target = real as unknown as Record<string | symbol, unknown>
+      return target[prop as string]
+    },
+  })
+}
+```
 
-## Authentication and Storage
+## Design Decisions
 
-Supabase Auth is integrated to manage user identities. The `userId` column in the `professionals` table, being unique and non-nullable, directly maps to a user managed by Supabase Auth. This allows for a clear association between an authenticated user and their professional profile within the application.
+Decoupling the database query layer (Drizzle ORM) from the Supabase client instance prevents tight coupling to Supabase-specific client abstractions for core entity operations. Tables like `appointments` (containing 13 columns) and `professionals` (containing 32 columns) benefit from Drizzle's compile-time query safety. Supabase Auth manages user identities and JSON Web Tokens, while application logic interacts directly with Postgres for relational joins, constraints, and cron-driven workloads like `/api/cron/reminders` and `/api/cron/whatsapp-watchdog`.
 
-For file management, Supabase Storage buckets are used. This is evident from columns like `avatarUrl` in both `professionals` and `clients` tables, and `fileUrl` in the `messages` table, all of which are of type `text` and store URLs pointing to assets hosted in Supabase Storage. This offloads file serving and management to a dedicated service, reducing the complexity of the application server.
-
-## Supabase Client Implementations
-
-Odys employs distinct Supabase client implementations for server-side and client-side operations, a common pattern in Next.js applications to handle different execution environments and security contexts.
-
-The server-side client, defined in `src/lib/supabase/server.ts`, provides an `async createClient` function that uses `createServerClient` from `@supabase/ssr`. This client is designed to run in server components and API routes, where it can securely access and manipulate HTTP cookies. The `cookies` object from `next/headers` is used to manage Supabase session tokens, ensuring that user sessions are correctly propagated and maintained across server requests. The `setAll` method includes a `try...catch` block, which silently handles potential errors during cookie setting.
-
-For browser-side interactions, `src/lib/supabase/client.ts` provides a `createClient` function that wraps `createBrowserClient`. A notable design choice here is the use of a JavaScript `Proxy`. This proxy defers the actual `createBrowserClient` call until the first property access (e.g., `createClient().auth.signIn`). This was implemented to circumvent a specific issue during `next build` where, in certain CI environments (like Dependabot), `process.env.NEXT_PUBLIC_SUPABASE_URL` might be empty. Without the proxy, `createBrowserClient` would throw an error during static pre-rendering, halting the build process. The proxy ensures that the client is only initialized when needed at runtime, allowing the build to complete successfully.
-
-## Design decisions
-
-The decision to adopt Supabase as a unified backend-as-a-service was primarily driven by the desire for rapid development and reduced operational overhead. Instead of separately managing a PostgreSQL database, an authentication service, and a file storage solution, Supabase provides these components as a cohesive, managed offering. This allows the development team to focus more on application logic rather than infrastructure.
-
-The integration of Drizzle ORM alongside Supabase's PostgreSQL was a deliberate choice to enhance developer experience. While Supabase offers its own client libraries for database interaction, Drizzle provides superior type safety, a more expressive query API, and robust schema migration tools, which are critical for maintaining a complex schema with 10 tables and numerous relationships. This trade-off introduces an additional dependency but pays dividends in code quality and maintainability.
-
-The use of separate server and client Supabase clients is a direct consequence of building with Next.js. `createServerClient` is essential for secure, authenticated data fetching in server components and API routes, where direct cookie manipulation is possible. Conversely, `createBrowserClient` is necessary for client-side interactions, such as user sign-up or profile updates from the browser. The specific implementation of a `Proxy` in `src/lib/supabase/client.ts` for the browser client is a pragmatic solution to a build-time environment variable challenge, prioritizing successful builds over a marginally simpler client initialization pattern.
-
-The consistent use of `ON DELETE CASCADE` for `professionalId` foreign keys across most related tables reflects a design decision to maintain data integrity and simplify cleanup. When a professional account is deleted, all their associated data, such as `clients`, `appointments`, and `messages`, is automatically removed. The exception for `appointments.recurringScheduleId` not having `ON DELETE CASCADE` suggests a deliberate choice to preserve historical appointment data even if the recurring schedule that generated it is removed, which could be important for auditing or client history.
+The decision to use a Proxy in `src/lib/supabase/client.ts` solves a specific build-time fragility inherent to static analysis and CI pipelines. Without lazy initialization, build commands fail when environment variables are unavailable. By intercepting property lookups, the browser client remains inert during pre-rendering stages while remaining fully operational on the client side at runtime.
 
 ## Potential improvements
 
-1.  **Centralize Supabase Client Configuration**: The `NEXT_PUBLIC_SUPABASE_URL!` and `NEXT_PUBLIC_SUPABASE_ANON_KEY!` environment variables are currently passed directly to `createServerClient` in `src/lib/supabase/server.ts` and `createBrowserClient` in `src/lib/supabase/client.ts`. Centralizing these environment variable accesses into a single configuration utility or constant would reduce repetition and make it easier to manage or update these values in the future.
-2.  **Improve Error Handling in Server Client**: The `setAll` method within `createClient` in `src/lib/supabase/server.ts` uses a `try {} catch {}` block that silently swallows any errors during cookie setting. While this might prevent crashes, it obscures potential issues with cookie management. Logging the error or providing a more explicit fallback mechanism could aid in debugging and ensure session integrity.
-3.  **Refine Proxy Type Safety**: In `src/lib/supabase/client.ts`, the `target[prop as string]` assertion within the Proxy's `get` handler bypasses some of TypeScript's type checking. While functional, exploring ways to provide more explicit type definitions for the proxied object, perhaps by using conditional types or a more advanced proxy pattern, could improve type safety and developer confidence when interacting with the client.
+1. **Strict environment validation in `src/lib/supabase/server.ts`**: The `createClient` function uses non-null assertions (`!`) on `process.env.NEXT_PUBLIC_SUPABASE_URL` and `process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY`. Implementing a runtime check or Zod schema validation would fail fast during server startup rather than throwing cryptic errors during runtime cookie operations.
+2. **Type alignment for browser proxy in `src/lib/supabase/client.ts`**: The Proxy cast uses `unknown as Record<string | symbol, unknown>`, which bypasses TypeScript property checking on the returned client methods. Refining the type definition to map directly against `SupabaseBrowserClient` would improve autocomplete and catch refactoring errors early.
+3. **Consolidated error handling in server cookie mutations**: The `setAll` method inside `src/lib/supabase/server.ts` silently swallows all errors via an empty `catch {}` block. Logging these failures or filtering for specific cookie header exceptions would aid in debugging session synchronization bugs.
 
 ## References
 
-*   `src/lib/supabase/server.ts`
-*   `src/lib/supabase/client.ts`
-*   `package.json`
+- `src/lib/supabase/server.ts`
+- `src/lib/supabase/client.ts`
+- `package.json`
