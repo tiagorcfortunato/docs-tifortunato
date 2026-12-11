@@ -1,76 +1,49 @@
 ---
-title: WhatsApp Integration
+title: "WhatsApp Architecture"
 description: "WhatsApp overview: corporate number architecture, Evolution API, ~20 templates"
 ---
 
-The WhatsApp integration is a cornerstone of Odys's communication strategy, enabling seamless interaction between professionals and their clients. This system handles everything from appointment confirmations and reminders to direct conversational messaging, all channeled through a corporate WhatsApp number. Understanding this integration is key to grasping how Odys facilitates timely and personalized client engagement.
+# WhatsApp Architecture
+
+Communication within odys centers around a unified messaging pipeline driven by the Evolution API and a dedicated corporate WhatsApp number setup. The system balances automated transactional messages, conversational AI interactions, and human-in-the-loop notifications over a single communication thread by applying strict visual formatting boundaries.
 
 ## Overview
 
-Odys uses the Evolution API as its WhatsApp Business API client, providing the infrastructure for sending and receiving messages. This API is configured locally via `docker-compose.evolution.yml`, which sets up the `evolution-api` service. All outbound messages are meticulously crafted using a set of 19 predefined templates, ensuring consistency and clarity. Incoming messages are processed through the `/api/whatsapp/webhook` route, which then routes them to the appropriate professional or client, often leveraging a context-setting mechanism to maintain conversational flow. The `messages` database table serves as the central repository for all these interactions, linking them directly to specific professionals and clients.
+The integration relies on Evolution API `v2.3.7` running via containerized services defined in `docker-compose.evolution.yml`, backed by PostgreSQL `15` and Redis `7-alpine`. The application codebase in `src/lib/whatsapp.ts` coordinates outreach across `19` distinct pre-formatted templates (`msgBookingRequest`, `msgBookingConfirmed`, `msgBookingRejected`, `msgBookingCancelled`, `msgReminder24h`, `msgReminder1h`, `msgCancelledByClientToPro`, `msgCancelledByProToClient`, `msgBookingConfirmedReceipt`, `msgBookingRejectedReceipt`, `msgRegistrationInvite`, `msgPaymentConfirmedToClient`, `msgPaymentConfirmedToPro`, `msgAppointmentCompletedToClient`, `msgAppointmentCompletedToPro`, `msgNoShowToClient`, `msgNoShowToPro`, `msgNewMessageToClient`, and `msgNewMessageToPro`). 
 
-## Evolution API Integration
+Traffic control is managed by dedicated rate limits configured as `whatsapp` under `rl:whatsapp`, permitting `10` requests per `1` minute window. For background health maintenance, a cron job executes `/api/cron/whatsapp-watchdog` daily at `0 9 * * *`.
 
-The core of the WhatsApp integration resides in `src/lib/whatsapp.ts`. This file acts as the primary interface for all WhatsApp communication within the Odys application. It relies on three crucial environment variables: `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, and `EVOLUTION_INSTANCE`, which define the endpoint, authentication, and specific WhatsApp instance to be used. The `isConfigured` function provides a quick check to ensure these variables are properly set before any message attempts.
+## Infrastructure and API Integration
 
-The `sendWhatsApp` function is the single entry point for dispatching messages. It accepts a `phone` number, the `text` content, and an optional `context` object. Before sending, the `normalizeBrazilianPhone` utility ensures the phone number is in a consistent international format, specifically handling Brazilian numbers by prefixing "55" if needed, while preserving other international formats.
+The container topology isolates the messaging infrastructure into a bridge network named `evolution-net`. The `postgres` service anchors instance data using the database name `evolution`, while `redis` coordinates caching and session state. The `evolution-api` container exposes port `8080` to the host, reading configuration parameters such as `AUTHENTICATION_API_KEY` and disabling global webhooks in favor of per-instance configuration.
 
-A critical aspect of `sendWhatsApp` is its `context` parameter. When a transactional message (like a reminder or confirmation) is sent to a client, the `professionalId` and optionally `appointmentId` are passed in this `context`. Upon successful delivery, `setOutboundContext` is called. As described in the code's comments, this function records the `professionalId` and `appointmentId` against the client's phone number in a `last_outbound:{phone}` key, typically in Redis. This allows the `/api/whatsapp/webhook` to intelligently route any subsequent client replies within a 2-hour window back to the correct professional and appointment, maintaining conversational continuity even in a stateless API environment.
+Communication from the Next.js runtime (`0.1.0`) to Evolution API uses a direct `fetch` call inside `sendWhatsApp()`. The client reads environment variables `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, and `EVOLUTION_INSTANCE`. If any of these are missing, `isConfigured()` returns `false`, causing `sendWhatsApp()` to log `whatsapp_not_configured` and return `false` without throwing an exception.
 
-The `sendWhatsApp` function is designed for resilience; it wraps the API call in a `try-catch` block and logs any failures using `logger.error`, returning `false` instead of throwing an exception. This prevents WhatsApp communication issues from cascading and disrupting other parts of the application. To prevent abuse, the `/api/whatsapp` endpoint is subject to a rate limit of 10 requests per minute.
+## Phone Normalization and Context Routing
 
-The `docker-compose.evolution.yml` file provides the local development setup for the Evolution API. It configures the `evolution-api` service using the `atendai/evolution-api:v1.8.2` image. Notably, it disables global webhooks (`WEBHOOK_GLOBAL_ENABLED: "false"`), instead relying on per-instance webhook configuration via an API call. This allows for fine-grained control over which events trigger webhooks, with the current setup explicitly mentioning `MESSAGES_UPSERT` as the event of interest for the `/api/whatsapp/webhook` endpoint.
+International phone numbers require strict formatting before reaching Evolution API v2.3+ payload structures. The `normalizeBrazilianPhone()` utility processes incoming strings by stripping non-digit characters via regular expressions. If a number already starts with `55` and contains `12` or more digits, or possesses a foreign country code with `12` or more digits, it preserves the prefix. Otherwise, it injects the `55` country code.
 
-## Message Templating Strategy
+Transactional messages passed to `sendWhatsApp()` can include an optional `context` parameter containing `professionalId` and an optional `appointmentId`. When present, successful outbound deliveries invoke `setOutboundContext()`, writing a tracking record to Redis under `last_outbound:{phone}`. This mechanism ensures that subsequent client replies within a two-hour window route directly to the correct professional and appointment without requiring manual lookup.
 
-To ensure a consistent brand voice and efficient communication, Odys defines all its outbound WhatsApp messages as distinct, exported functions within `src/lib/whatsapp.ts`. This centralized approach prevents message strings from being scattered across various API routes or services.
+## Visual Templating and Thread Separation
 
-The system employs a visual templating strategy for client-facing transactional messages. Functions like `transactionalHeader` and `TRANSACTIONAL_FOOTER` are used to prepend and append standardized elements, including a `HEADER_RULE` (a line of "━━━━━━━━━━━━━━━━━"), an emoji, a label, and the professional's name. This visual structure helps clients distinguish automated notifications from direct conversational replies, which is particularly important when the same Odys WhatsApp number handles both types of interactions.
+Sharing a single corporate WhatsApp number between automated system alerts and conversational AI threads creates visual ambiguity for end users. To resolve this, `src/lib/whatsapp.ts` enforces structural boundaries using `transactionalHeader()` and `TRANSACTIONAL_FOOTER`. Client-facing notifications render a heavy Unicode rule block (`━━━━━━━━━━━━━━━━━`), an identifying emoji, a bold label naming the professional, and a trailing signature pointing to `odys.com.br`. 
 
-Odys currently utilizes 19 distinct message templates, covering a wide range of scenarios:
-
-*   **Booking Management**: `msgBookingRequest` (to professional), `msgBookingConfirmed`, `msgBookingRejected`, `msgBookingCancelled` (to client).
-*   **Reminders**: `msgReminder24h`, `msgReminder1h`.
-*   **Cancellation Notifications**: `msgCancelledByClientToPro`, `msgCancelledByProToClient`.
-*   **Professional Receipts**: `msgBookingConfirmedReceipt`, `msgBookingRejectedReceipt`, `msgPaymentConfirmedToPro`, `msgAppointmentCompletedToPro`, `msgNoShowToPro`. These provide immediate feedback to professionals on actions they've taken.
-*   **Payment & Completion**: `msgPaymentConfirmedToClient`, `msgAppointmentCompletedToClient`.
-*   **No-Show**: `msgNoShowToClient`.
-*   **Registration Invite**: `msgRegistrationInvite`, which can be appended to other messages to encourage clients to create an account.
-*   **Conversational Messaging**: `msgNewMessageToClient`, `msgNewMessageToPro`, which notify recipients of new messages in their chat threads.
-
-Each template function takes specific options as parameters, allowing for dynamic content insertion (e.g., client name, date, time, professional name, or a link to the professional's slug). This structured approach simplifies message generation and ensures that all necessary information is included in a clear, readable format.
-
-## Database Interaction
-
-The `messages` table is central to storing all WhatsApp communications. It captures the `professionalId` and `clientId` to link messages to specific conversations, along with `sender` (indicating if the message came from the professional or client), `type` (e.g., text), and the `content` itself. The `fileUrl` column is present, suggesting future capabilities for rich media messages. Timestamps like `createdAt` and `readAt` provide a complete audit trail of message flow and engagement.
-
-Beyond the `messages` table, the WhatsApp integration interacts with several other tables to fulfill its functions:
-
-*   `professionals`: Provides details like `name`, `phone`, and `slug` for message personalization and linking.
-*   `clients`: Supplies `name` and `phone` for addressing messages and identifying recipients.
-*   `appointments`: Crucial for linking reminders, confirmations, and cancellations to specific scheduled events. The `reminderSent24h` and `reminderSent1h` boolean columns in this table track whether these specific WhatsApp reminders have been dispatched.
-*   `recurringSchedules`: While not directly referenced in `whatsapp.ts`, this table likely informs the creation of `appointments` that then trigger WhatsApp messages.
-
-The `notifications` table, with its `recipientId`, `recipientType`, `type`, `title`, and `body` columns, could potentially be used to store a record of WhatsApp messages sent, or to trigger other forms of notifications based on WhatsApp events.
+Internal receipts sent to professionals, such as `msgBookingConfirmedReceipt` and `msgBookingRejectedReceipt`, omit this footer and rely on plain text summaries, preventing clutter in management threads while keeping audit trails distinct.
 
 ## Design Decisions
 
-The design of Odys's WhatsApp integration reflects several deliberate choices aimed at maintainability, consistency, and user experience:
+- **Exception-free delivery**: `sendWhatsApp()` catches all network and HTTP errors, logging them via `logger.error()` and returning `false`. This prevents external messaging failures from crashing core application flows like booking requests or payment processing.
+- **Per-instance webhooks**: By setting `WEBHOOK_GLOBAL_ENABLED: "false"` in `docker-compose.evolution.yml`, the architecture avoids monolithic webhook routing, requiring explicit instance registration via API.
+- **Flat payload structures**: The `fetch` payload targets `/message/sendText/{INSTANCE}` with a flat structure containing `number`, `text`, and a `1200` millisecond `delay` parameter, aligning with Evolution API v2 requirements rather than nested v1 wrappers.
 
-*   **Centralized Message Definitions**: Placing all message templates in `src/lib/whatsapp.ts` is a clear decision to enforce consistency. It means that any change to a message's wording or structure only needs to happen in one place, reducing the risk of discrepancies and simplifying updates. This also makes it easier for developers to understand all possible outbound communications.
-*   **Evolution API for WhatsApp Business**: The choice of Evolution API, as evidenced by `docker-compose.evolution.yml` and `src/lib/whatsapp.ts`, provides a self-hostable, flexible solution for interacting with the WhatsApp Business API. This allows Odys to manage its own infrastructure and potentially customize the API client's behavior, rather than relying on a fully managed third-party service.
-*   **Outbound Context Management**: The `context` parameter in `sendWhatsApp` and the subsequent call to `setOutboundContext` addresses a fundamental challenge of stateless APIs: maintaining conversational state. By temporarily storing the `professionalId` and `appointmentId` associated with an outbound message, Odys can correctly attribute and route inbound replies, creating a more natural and efficient communication flow for both clients and professionals.
-*   **Transactional Message Formatting**: The use of `transactionalHeader` and `TRANSACTIONAL_FOOTER` with distinct rule lines is a thoughtful design choice. It visually differentiates automated system messages from direct human-to-human or AI-driven conversations within the same WhatsApp thread, improving clarity for the end-user.
-*   **Resilient `sendWhatsApp` Function**: The `sendWhatsApp` function's design to catch errors and return a boolean, rather than throwing exceptions, prioritizes system stability. This means that a temporary issue with the WhatsApp API or network connectivity won't crash the entire application, allowing other processes to continue while the communication failure is logged for later review.
+## Potential improvements
 
-## Potential Improvements
-
-1.  **Internationalization of Message Templates**: All 19 message templates in `src/lib/whatsapp.ts` are currently hardcoded in Portuguese. As Odys expands, these messages will need to be localized. A concrete improvement would be to extract these strings into a dedicated i18n system (e.g., JSON files or a translation service) and modify the template functions to accept a `locale` parameter, fetching the appropriate translated text. This would make the application adaptable to different languages without requiring code changes for each new locale.
-2.  **Support for Rich Media Messages**: The `messages` table includes a `fileUrl` column, indicating an architectural readiness for sending and receiving media. However, the `sendWhatsApp` function in `src/lib/whatsapp.ts` currently only supports sending `text`. Extending `sendWhatsApp` to handle `fileUrl` by calling the appropriate Evolution API endpoint (e.g., `sendImage`, `sendFile`) would allow professionals to share documents, images, or other media with clients, enriching the communication experience.
-3.  **Enhanced Phone Number Normalization**: The `normalizeBrazilianPhone` function in `src/lib/whatsapp.ts` is specifically tailored for Brazilian phone numbers. While effective for the current context, if Odys plans to operate in other countries, this function would need to be generalized to handle various international phone number formats. This could involve integrating a more comprehensive phone number parsing library (e.g., `libphonenumber-js`) or implementing logic to detect country codes beyond "55".
-4.  **Granular Webhook Event Handling**: The `docker-compose.evolution.yml` configures the Evolution API to only listen for `MESSAGES_UPSERT` events via its webhook. While sufficient for basic message exchange, the Evolution API likely supports other events (e.g., message delivery receipts, read receipts, message status updates). Expanding the webhook configuration to include these events could provide valuable feedback to the Odys application, allowing for more sophisticated UI features (like "delivered" or "read" indicators) or more precise tracking of message engagement.
+- **Hardcoded base URLs**: The constant `APP_URL` and hardcoded domain references inside functions like `msgBookingRequest()` (`https://odys.com.br/dashboard`) should be extracted into dynamic environment variables or configuration helpers to support multi-tenant custom domains or staging environments without code modifications.
+- **Magic delay values**: The `delay: 1200` parameter in `src/lib/whatsapp.ts` is hardcoded directly into the JSON payload body. Moving this to a configuration constant or parameterizing it would allow dynamic adjustment based on message length or queue depth.
+- **Missing retry logic**: `sendWhatsApp()` logs errors and returns `false` on the first network failure. Introducing an exponential backoff retry wrapper around the `fetch` block in `src/lib/whatsapp.ts` would improve message delivery reliability during transient network partitions.
 
 ## References
 
-*   `src/lib/whatsapp.ts`
-*   `docker-compose.evolution.yml`
+- `src/lib/whatsapp.ts`
+- `docker-compose.evolution.yml`

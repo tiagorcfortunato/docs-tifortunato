@@ -1,71 +1,63 @@
 ---
-title: WhatsApp Message Templates
-description: "The ~19 msg* template functions, formatting strategy"
+title: "Message Templates"
+description: "The 18 message template functions and formatting strategy for WhatsApp integration"
 ---
 
-# WhatsApp Message Templates
+# Message Templates
 
-The `src/lib/whatsapp.ts` file serves as the central hub for all WhatsApp communication originating from the Odys application. It encapsulates the integration with the Evolution API, handles phone number normalization, and, crucially, defines a comprehensive set of pre-formatted message templates. This centralization ensures consistency in messaging, simplifies maintenance, and provides a single source of truth for how Odys communicates with its users via WhatsApp.
+Transactional notifications and conversational alerts drive the communication loop between clients and professionals over WhatsApp. The module in `src/lib/whatsapp.ts` centralizes all outbound text generation, isolating structural string building from database logic, route handlers, and state mutations.
 
 ## Overview
 
-At its core, `src/lib/whatsapp.ts` manages the interaction with the Evolution API, a third-party service responsible for sending WhatsApp messages. The file is structured to provide both the underlying sending mechanism and a rich library of application-specific message content.
+Odys manages communications via the Evolution API, requiring a predictable pattern for message composition. The codebase contains exactly 18 message template functions (`messageTemplateCount: 18`), ranging from initial booking requests to no-show notifications and chat previews. Hardcoding message strings directly within API endpoints is strictly prohibited by architectural convention; every outbound transmission must call one of these exported functions.
 
-The module exports a total of `19` distinct message template functions, each designed for a specific transactional or notification purpose within the Odys ecosystem. These templates cover a wide range of interactions, including:
+The templates divide cleanly into client-facing transactional notices and professional-facing receipts or alerts. Client-facing messages wrap content in a consistent visual container to distinguish automated notifications from conversational AI responses sharing the same WhatsApp thread.
 
-*   **Booking Management**: `msgBookingRequest`, `msgBookingConfirmed`, `msgBookingRejected`, `msgBookingCancelled`
-*   **Reminders**: `msgReminder24h`, `msgReminder1h`
-*   **Cancellation Notifications**: `msgCancelledByClientToPro`, `msgCancelledByProToClient`
-*   **Receipts for Professionals**: `msgBookingConfirmedReceipt`, `msgBookingRejectedReceipt`, `msgPaymentConfirmedToPro`, `msgAppointmentCompletedToPro`, `msgNoShowToPro`, `msgNewMessageToPro`
-*   **Client-facing Notifications**: `msgPaymentConfirmedToClient`, `msgAppointmentCompletedToClient`, `msgNoShowToClient`, `msgNewMessageToClient`
-*   **Registration Invitation**: `msgRegistrationInvite`
+## Formatting Strategy and Visual Hierarchy
 
-Beyond the templates, the file also provides essential utility functions like `normalizeBrazilianPhone` for standardizing phone numbers and `sendWhatsApp` which orchestrates the actual API call, including a mechanism for routing subsequent client replies back to the correct professional or appointment context.
+Client-facing transactional messages use a strict visual layout defined by `transactionalHeader` and `TRANSACTIONAL_FOOTER`. The header inserts a heavy rule line (`HEADER_RULE`), followed by an emoji, a bold label naming the notification type, and the professional's name. The footer appends branding and a link to the application domain.
 
-## WhatsApp API Integration
+```ts
+const HEADER_RULE = "━━━━━━━━━━━━━━━━━"
 
-The `sendWhatsApp` function is the primary interface for dispatching messages. It relies on environment variables (`EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE`) to configure its connection to the Evolution API. Before attempting any send operation, an `isConfigured` check ensures that these critical environment variables are present, preventing messages from being sent if the API is not properly set up.
+function transactionalHeader(emoji: string, label: string, professionalName: string): string {
+  return `${HEADER_RULE}\n${emoji} *${label}* · ${professionalName}\n${HEADER_RULE}\n\n`
+}
+```
 
-A key preprocessing step before sending any message is the normalization of the recipient's phone number. The `normalizeBrazilianPhone` function takes a phone number in various formats and converts it into a standardized international format without the leading `+`. For Brazilian numbers, it prepends `55` if the country code is missing. This ensures that the Evolution API receives numbers in a consistent and expected format, regardless of how they were initially captured in the application.
+This structural separation ensures that when a client receives a reminder like `msgReminder24h` or a confirmation like `msgBookingConfirmed`, the visual weight immediately signals an automated system message rather than an ad-hoc chat reply from the AI agent.
 
-The `sendWhatsApp` function also includes a crucial `context` parameter. When provided, this context—containing `professionalId` and optionally `appointmentId`—is stored using `setOutboundContext` upon successful message delivery. This mechanism is vital for Odys's conversational routing: if a client replies to a transactional message within a certain timeframe, the incoming webhook can use this stored context to automatically route the reply to the relevant professional or appointment, ensuring continuity in the conversation. This is particularly important for client-facing transactional messages like reminders and confirmations.
+Phone numbers undergo normalization through `normalizeBrazilianPhone`. The function strips non-digits and inspects the length and prefix. If a number lacks a country code or starts with the Brazilian trunk prefix, it formats it to the international standard without the `+` sign required by the Evolution API payload.
 
-Error handling within `sendWhatsApp` is designed for resilience. Instead of throwing exceptions, it logs errors to the console and returns a `boolean` indicating success or failure. This allows calling code to react gracefully to API failures without crashing the application flow.
+## Template Inventory
 
-## Visual Templating Strategy
+The 18 exported templates cover every lifecycle event in the scheduling engine:
 
-A notable design choice within `src/lib/whatsapp.ts` is the implementation of a visual templating strategy for client-facing transactional messages. This is achieved through the `transactionalHeader` function and the `TRANSACTIONAL_FOOTER` constant.
+- **Booking Lifecycle:** `msgBookingRequest`, `msgBookingConfirmed`, `msgBookingRejected`, `msgBookingCancelled`, `msgBookingConfirmedReceipt`, `msgBookingRejectedReceipt`
+- **Reminders & Timeline:** `msgReminder24h`, `msgReminder1h`, `msgAppointmentCompletedToClient`, `msgAppointmentCompletedToPro`
+- **Cancellations & No-Shows:** `msgCancelledByClientToPro`, `msgCancelledByProToClient`, `msgNoShowToClient`, `msgNoShowToPro`
+- **Financial & Onboarding:** `msgPaymentConfirmedToClient`, `msgPaymentConfirmedToPro`, `msgRegistrationInvite`
+- **Messaging & Chat:** `msgNewMessageToClient`, `msgNewMessageToPro`
 
-The `HEADER_RULE` constant, a repeating string of "━━━━━━━━━━━━━━━━━", is used to create a distinct visual separator. The `transactionalHeader` function combines an emoji, a label (e.g., "Consulta confirmada"), and the professional's name, all framed by these rule lines. Similarly, the `TRANSACTIONAL_FOOTER` adds a consistent branding message, "_Odys · agenda inteligente · odys.com.br_", also often preceded by rule lines.
-
-This visual framing serves a critical purpose: it clearly distinguishes automated, system-generated notifications from more conversational, AI-driven replies within the same WhatsApp chat thread. By giving automated messages a consistent, structured appearance, users can quickly discern the nature of the communication, which is essential for maintaining clarity and trust when a single Odys WhatsApp number handles multiple communication channels.
-
-## Message Templates
-
-The `19` `msg*` functions are responsible for generating the actual message strings. Each function takes an `opts` object with specific parameters relevant to the message's content, such as `professionalName`, `clientName`, `date`, and `time`. These functions then interpolate these options into predefined string literals, often incorporating the `transactionalHeader` and `TRANSACTIONAL_FOOTER` for client-facing messages.
-
-For example, `msgBookingConfirmed` constructs a message that includes a confirmation emoji, the professional's name in the header, and details about the appointment, concluding with the standard Odys footer. In contrast, `msgBookingRequest` is a simpler message directed to the professional, outlining a new booking request without the full transactional header/footer.
-
-The `msgRegistrationInvite` function is a unique template designed to be appended to other messages. It dynamically generates a registration link, pre-filling parameters like `email`, `phone`, and `name` to streamline the user onboarding process.
+Functions like `msgRegistrationInvite` dynamically append query parameters using `URLSearchParams` to pass email, phone, and name into the registration flow. Meanwhile, core dispatch occurs through `sendWhatsApp`, which handles environment checks, payload construction against the Evolution API, and Redis context binding via `setOutboundContext` when a contextual reply window is needed.
 
 ## Design Decisions
 
-The architecture of `src/lib/whatsapp.ts` reflects several deliberate design choices aimed at maintainability, user experience, and operational robustness:
+**Centralized Message Definitions**  
+Placing all 18 templates inside `src/lib/whatsapp.ts` prevents string duplication across disparate webhooks and server actions. If WhatsApp formatting rules change or markdown conventions shift, developers modify a single file rather than hunting down hardcoded templates across route handlers.
 
-*   **Centralized Message Definitions**: By consolidating all `19` message templates within a single file, the codebase achieves a "single source of truth" for WhatsApp communications. This prevents message variations across different parts of the application, simplifies updates to messaging content, and makes it easier for developers to understand the full scope of outbound WhatsApp interactions.
-*   **Function-based Templates**: Rather than using simple string constants, each message is encapsulated in a dedicated function. This allows for dynamic content generation, where specific details (like client names, dates, and times) can be injected as parameters. This approach leverages TypeScript's type safety, ensuring that all required data for a message is explicitly passed, reducing the likelihood of incomplete or malformed messages.
-*   **Distinct Visual Cues**: The use of `HEADER_RULE`, `transactionalHeader`, and `TRANSACTIONAL_FOOTER` is a conscious decision to enhance the user experience. In environments where a single WhatsApp number might handle both automated notifications and interactive AI conversations, clear visual demarcation helps users quickly categorize messages, reducing confusion and improving the perceived professionalism of the communication.
-*   **Resilient `sendWhatsApp`**: The choice for `sendWhatsApp` to return a `boolean` and log errors internally, rather than throwing exceptions, prioritizes graceful degradation. This design allows the application to continue operating even if the WhatsApp API is temporarily unavailable, preventing critical user flows from being interrupted by external service issues.
-*   **Contextual Reply Routing**: The `context` parameter in `sendWhatsApp` and its integration with `setOutboundContext` is a forward-thinking design. It addresses the challenge of routing asynchronous replies in a stateless communication channel like WhatsApp, ensuring that user responses can be intelligently directed back to the relevant professional or appointment without requiring complex, real-time session management.
+**Silent Failure on API Errors**  
+The `sendWhatsApp` function catches network exceptions and returns `false` instead of throwing errors. This choice prevents unhandled rejections in background jobs or webhook handlers when the external Evolution API experiences downtime or configuration lapses.
+
+**Visual Distinction for Shared Threads**  
+Because the same WhatsApp instance might handle both AI conversational replies and automated transactional alerts, `transactionalHeader` uses thick unicode box-drawing characters (`━━━━━━━━━━━━━━━━━`). This prevents users from confusing automated schedule receipts with freeform chat messages.
 
 ## Potential Improvements
 
-While the current implementation is effective, several areas could be enhanced to improve flexibility, maintainability, and user experience:
-
-1.  **Internationalization (i18n) Support**: All `19` message templates currently hardcode strings in Portuguese. For an application with potential global aspirations, integrating an i18n framework would be crucial. This would involve extracting all message strings into locale-specific resource files and updating the template functions to retrieve messages based on the user's preferred language. This change would primarily affect the string literals within functions like `msgBookingConfirmed` and `msgReminder24h`.
-2.  **Template Abstraction and Composition**: Many client-facing templates share a common structure (header, main content, footer). The current approach involves repeating the `transactionalHeader(...)` and `TRANSACTIONAL_FOOTER` calls in each function. A higher-order function or a base template builder could abstract this common structure, allowing individual message functions to focus solely on their unique content. For example, a `createTransactionalMessage` helper could take the emoji, label, professional name, and the main body text, then automatically apply the header and footer. This would reduce boilerplate and improve consistency across templates.
-3.  **Robust Error Logging and Monitoring**: The `sendWhatsApp` function currently uses `console.warn` and `console.error` for logging. While functional, integrating with a dedicated logging service (e.g., Sentry, DataDog) would provide better visibility into message delivery failures, allow for structured logging, and enable alerts for critical issues. This would involve replacing the `console.error` calls within the `try...catch` block of `sendWhatsApp` with calls to a more sophisticated logging utility.
+- **Localization and i18n:** All 18 template functions in `src/lib/whatsapp.ts` hardcode Portuguese strings directly into template literals. Extracting these strings into localization dictionaries keyed by language would support multi-language deployments.
+- **Template Return Type Safety:** The template functions return unformatted `string` primitives. Introducing a branded type or strict return interface for outbound payloads could prevent accidental malformation of WhatsApp markdown tokens like single and double asterisks.
+- **URL Construction Utility:** Functions like `msgCancelledByProToClient` and `msgAppointmentCompletedToClient` concatenate `APP_URL` manually with path segments. Centralizing URL generation into a dedicated helper function within `src/lib/whatsapp.ts` would reduce potential issues with double slashes or missing parameters.
 
 ## References
 
-*   `src/lib/whatsapp.ts`
+- `src/lib/whatsapp.ts`

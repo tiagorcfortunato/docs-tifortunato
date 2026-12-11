@@ -1,59 +1,42 @@
 ---
-title: Shared Drizzle Schema
-description: Shared Drizzle schema via relative import, tsconfig include
+title: "Shared Schema"
+description: "Shared Drizzle schema via relative import, tsconfig exclude"
 ---
 
-# Shared Drizzle Schema
+# Shared Schema
 
-In the odys application, the database schema is a foundational element, defining the structure of all persistent data. This document delves into the Drizzle ORM schema, located at `src/lib/db/schema.ts`, and explains how it is shared and utilized across different parts of the application, specifically focusing on its integration within the `mcp-server` module. Understanding this shared schema is crucial for comprehending how data is modeled, stored, and accessed consistently throughout the system.
+The architecture of odys relies on a unified data layer where the Model Context Protocol server inside `mcp-server/src/db.ts` directly consumes the primary application's Drizzle ORM definitions located at `src/lib/db/schema.ts`. By establishing a relative TypeScript import across package boundaries, the codebase eliminates type duplication and prevents schema drift between the core Next.js system and auxiliary runtime services.
 
 ## Overview
 
-The core of odys's data model is encapsulated in a single Drizzle schema file, `src/lib/db/schema.ts`. This file serves as the single source of truth for the database structure, defining a total of 10 tables that represent the various entities and relationships within the application. These tables cover essential domains such as `professionals`, `clients`, `appointments`, `messages`, and `notifications`, among others.
+The database topology consists of 12 tables managed through `drizzle-orm/postgres-js`. These tables support a comprehensive scheduling and agentic workflow for service professionals. The schema governs everything from core entities like `professionals` and `clients` to operational records such as `appointments`, `availability`, `recurringSchedules`, `clientNotes`, `messages`, `follows`, `reviews`, `notifications`, and telemetry tracking via `agentMetrics`. Connection management is handled in `mcp-server/src/db.ts`, which loads environment configuration from `.env.local` and `.env` before instantiating the postgres client with statement preparation disabled (`prepare: false`).
 
-The `mcp-server` module, responsible for various backend operations, connects to the PostgreSQL database and interacts with this schema. The database connection logic, found in `mcp-server/src/db.ts`, imports the shared schema using a relative path. To ensure that TypeScript correctly understands the types and structure defined in this shared file, the `mcp-server/tsconfig.json` configuration explicitly includes the schema file in its compilation scope. This setup ensures that both the database interaction layer and any other parts of the application that need to understand the data model operate with a consistent and type-safe view of the database.
+## Schema Architecture and Relationships
 
-## Schema Definition
+Entity relationships across the system rely heavily on UUID primary keys paired with cascade deletions. For instance, the `availability` and `clients` tables reference `professionals.id` with `onDelete: "cascade"`, ensuring that removing a professional purges their operating hours and client roster. Similarly, `appointments` link a professional to a client and optionally attach to `recurringSchedules.id`. 
 
-The `src/lib/db/schema.ts` file leverages Drizzle ORM to define the database tables. Each table is declared using `pgTable`, specifying its SQL name and a set of columns.
+Data integrity receives special care in the `appointments` table, where a unique index named `appointments_pro_starts_at_active_uidx` enforces constraints on `professionalId` and `startsAt`, filtered conditionally via `sql\`${t.status} NOT IN ('rejected', 'cancelled')\``. This design choice allows the database engine to reject concurrent double-booking attempts with error code 23505, complementing application-level transactional pre-checks.
 
-For instance, the `professionals` table, central to the application, defines 24 columns. It includes fundamental details like `id` (a `uuid` primary key with a default random value), `userId` (a `text` column, unique and not nullable, likely referencing an external authentication system like Supabase), `name`, `slug` (a unique identifier for public profiles), `phone`, `email`, and `profession`. Beyond basic contact information, it captures business-specific attributes such as `sessionDuration` and `sessionPrice` (both `integer`s with default values), `plan` (a `text` column defaulting to "free"), and `paymentType`. It also includes fields for payment integration with Pix (`pixKeyType`, `pixKey`) and Stripe (`stripeCustomerId`, `stripeSubscriptionId`), along with operational flags like `autoConfirm` and `active`. Timestamp columns `createdAt` and `updatedAt` are standard for tracking record lifecycle.
+Communication and tracking are similarly codified. The `messages` table logs interactions between professionals and clients with content type support, while `reviews` forces a one-to-one relationship with `appointments` through a unique constraint on `appointmentId`. Operational analytics reside in `agentMetrics`, which records per-turn WhatsApp intake telemetry, capturing tokens, latencies, provider usage arrays, and turn outcomes without blocking primary message flows.
 
-While many foreign key relationships are defined with `onDelete: "cascade"` (e.g., `availability.professionalId`, `clients.professionalId`, `appointments.clientId`), ensuring automatic cleanup of dependent records, it's important to note exceptions. For instance, the `appointments.recurringScheduleId` column references `recurringSchedules.id` without an explicit `onDelete` action. This means that if a `recurringSchedule` is deleted, associated `appointments` will not be automatically deleted; instead, their `recurringScheduleId` will be set to `null`.
+## Module Boundaries and TypeScript Configuration
 
-Several tables also define indexes to optimize query performance. For example, `availability` has an index on `professionalId`, `clients` on `professionalId` and `userId`, and `appointments` on `professionalId`, `clientId`, `startsAt`, and `status`. These indexes are critical for speeding up common lookup and filtering operations.
-
-## Database Connection in `mcp-server`
-
-The `mcp-server/src/db.ts` file is responsible for establishing the database connection for the `mcp-server` module. It uses `postgres-js` as the underlying PostgreSQL client and `drizzle-orm/postgres-js` for the ORM layer.
-
-Before connecting, it loads environment variables using `dotenv`. It prioritizes `.env.local` for local development overrides, then falls back to `.env`. A critical check ensures that `DATABASE_URL` is defined, exiting the process if it's missing, which highlights the absolute necessity of this configuration for the server to function.
-
-The shared schema is imported via a relative path: `import * as schema from "../../src/lib/db/schema.js"`. This import brings all the table definitions into the `schema` object. The `drizzle` function then initializes the ORM client, passing the `postgres` client and the imported `schema` object. This `db` instance is then exported, making it available for all database operations within the `mcp-server` module.
-
-## TypeScript Configuration for Shared Schema
-
-The `mcp-server/tsconfig.json` file plays a vital role in ensuring that TypeScript correctly processes the shared Drizzle schema. While `mcp-server` has its own `src` directory, the schema file `src/lib/db/schema.ts` resides outside this immediate scope, at the repository root level.
-
-To make TypeScript aware of this file and include it in the compilation and type-checking process for `mcp-server`, the `tsconfig.json` explicitly lists it in the `include` array: `"../src/lib/db/schema.ts"`. Without this explicit inclusion, TypeScript might not resolve the types correctly when `mcp-server/src/db.ts` attempts to import the schema, leading to potential type errors or a lack of type safety. This configuration ensures that the `mcp-server` module benefits from the full type inference and validation provided by Drizzle and TypeScript for the entire database schema.
+Bridging `mcp-server` and the main application directory requires careful module resolution. The `mcp-server/tsconfig.json` file explicitly includes `../src/lib/db/schema.ts` alongside its local `src/**/*` glob pattern, permitting the MCP server to compile cleanly against the central data structures without requiring a separate published npm package for the database layer.
 
 ## Design Decisions
 
-The current structure reflects several deliberate design choices:
+- **Relative Schema Import**: Importing `* as schema` from `../../src/lib/db/schema.js` via a relative path avoids the overhead of maintaining a separate monorepo build pipeline or publishing internal types to a registry, keeping iteration speed high for early-stage development.
+- **Statement Preparation Disabled**: The postgres client initialization in `mcp-server/src/db.ts` explicitly sets `{ prepare: false }`. This choice accommodates transaction poolers (such as Supabase's PgBouncer) which often struggle with prepared statements in serverless or edge environments.
+- **Conditional Unique Indexing**: Restricting the appointment collision index to active statuses prevents canceled or rejected appointments from permanently locking down historical time slots, resolving a classic scheduling edge case cleanly at the database layer.
 
-1.  **Centralized Schema Definition**: Placing the entire Drizzle schema in a single file, `src/lib/db/schema.ts`, establishes a single source of truth for the database structure. This reduces redundancy and ensures consistency across any part of the application that interacts with the database, preventing schema drift.
-2.  **Relative Path Import**: The `mcp-server/src/db.ts` file uses a relative path (`../../src/lib/db/schema.js`) to import the schema. This approach avoids the need for complex path aliases or monorepo-specific package configurations for this particular shared utility. It's a straightforward way to access a file located higher up in the directory hierarchy.
-3.  **Explicit `tsconfig.json` Inclusion**: The decision to explicitly include `../src/lib/db/schema.ts` in `mcp-server/tsconfig.json`'s `include` array is a pragmatic one. It directly addresses the challenge of type-checking files outside a module's default source root, ensuring that the `mcp-server`'s TypeScript compiler correctly understands the schema's types without requiring broader, potentially less performant, `include` patterns.
-4.  **`onDelete: "cascade"` for Relationships**: The widespread use of `onDelete: "cascade"` on foreign keys (e.g., `availability.professionalId`, `clients.professionalId`, `appointments.clientId`) simplifies application logic by offloading referential integrity and cleanup to the database. This is a powerful feature for maintaining data consistency, especially in a system where parent entities (like `professionals`) are frequently managed.
+## Potential improvements
 
-## Potential Improvements
-
-1.  **Introduce Path Aliases for Shared Modules**: The relative import `../../src/lib/db/schema.js` in `mcp-server/src/db.ts` can become brittle if the file structure changes. Introducing a path alias (e.g., `@/lib/db/schema`) configured in the root `tsconfig.json` and consumed by `mcp-server/tsconfig.json` would make imports more robust and readable.
-2.  **Schema Modularity with Domain-Specific Files**: With 10 tables, the `src/lib/db/schema.ts` file is quite large. Breaking it down into smaller, domain-specific files (e.g., `src/lib/db/professionals.ts`, `src/lib/db/appointments.ts`, `src/lib/db/clients.ts`) and then re-exporting them from a central `src/lib/db/schema.ts` would improve organization and maintainability. This would make it easier to navigate and manage individual table definitions.
-3.  **Leverage Drizzle `pgEnum` for Type Safety**: Many `text` columns, such as `professionals.profession`, `professionals.plan`, `appointments.status`, `messages.sender`, and `notifications.type`, represent a fixed set of values. Using Drizzle's `pgEnum` feature would enforce these constraints at the database level and provide stronger type safety in TypeScript, preventing invalid string values from being inserted. For example, `professionals.profession` could be `pgEnum("profession_enum", ["psychologist", "personal_trainer", "nutritionist"])`.
+- **Centralize Environment Loading**: The environment configuration logic in `mcp-server/src/db.ts` manually resolves paths relative to `fileURLToPath(import.meta.url)` and reads `.env.local` and `.env`. Extracting this initialization into a shared configuration utility within `src/` would unify environment variable parsing across both the main Next.js app and the MCP server.
+- **Type Export Cleanliness**: In `mcp-server/src/db.ts`, schema is re-exported alongside `db`. Enforcing explicit type-only exports (`export type * from ...`) where runtime values are unneeded could reduce bundle footprint and clarify module intent.
+- **Strict Nullability on Metrics Arrays**: The `providersUsed` column in `agentMetrics` is typed as a text array (`text("providers_used").array()`), which can lead to null vs. empty array ambiguities during telemetry ingestion. Enforcing a default empty array or a non-nullable constraint in schema definitions would simplify downstream metrics aggregation queries.
 
 ## References
 
-*   `src/lib/db/schema.ts`
-*   `mcp-server/src/db.ts`
-*   `mcp-server/tsconfig.json`
+- `mcp-server/src/db.ts`
+- `src/lib/db/schema.ts`
+- `mcp-server/tsconfig.json`
