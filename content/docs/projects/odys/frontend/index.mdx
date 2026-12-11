@@ -1,64 +1,37 @@
 ---
-title: Frontend Overview
-description: An in-depth look at the Odys frontend architecture, built with Next.js 16 App Router, React Server Components, Tailwind CSS, and shadcn/ui.
+title: "frontend"
+description: "Frontend overview: Next.js 16 App Router, RSC patterns, Tailwind + shadcn"
 ---
 
-# Frontend Overview
+# frontend
 
-The Odys frontend is a modern web application built on the Next.js 16 App Router, leveraging the power of React Server Components (RSC) to deliver a fast and interactive user experience. This document explores the core architectural choices, styling methodologies, and key third-party integrations that define the Odys user interface.
+The presentation layer of `odys` operates on Next.js `16.2.4` using the App Router architecture paired with React `19.2.5`. This foundation leverages React Server Components (RSC) to minimize client-side JavaScript execution while preserving interactive patterns where state is required. The styling stack combines Tailwind CSS with component primitives from `shadcn`, while user feedback is handled via `sonner` toasts and analytics flow through PostHog, Vercel Analytics, and SpeedInsights.
 
 ## Overview
 
-The frontend application is structured around Next.js's App Router, which enables a hybrid approach to rendering, combining server-side rendering (SSR), static site generation (SSG), and client-side rendering (CSR) as needed. This architecture is designed to optimize initial page load performance and improve SEO. Styling is handled by Tailwind CSS, a utility-first framework, complemented by shadcn/ui components for a consistent and accessible design system.
+The root layout in `src/app/layout.tsx` establishes the global shell for the application. It loads two distinct typography families using `next/font/google`: `Plus_Jakarta_Sans` assigned to the variable `--font-sans` with weights ranging from `400` to `800`, and `Montserrat` assigned to `--font-montserrat` for high-weight display typography at weights `700`, `800`, and `900`. 
 
-The application interacts with a comprehensive backend API, exposing 23 distinct routes, including endpoints for booking, client management, messaging, and payment processing via Stripe. Data persistence is managed through a Drizzle ORM schema comprising 10 tables, which the frontend indirectly accesses through these API routes. Key integrations include Supabase for authentication and database services, Stripe for payment processing, and Groq SDK for AI-powered features, such as the `/api/ai/chat` endpoint.
+The HTML document initializes with language set to `pt_BR`. To prevent theme-switching flashes before the client-side bundle hydrates, an inline script reads `odys-theme` from `localStorage` and conditionally applies the `dark` class to `document.documentElement`. Accessibility is integrated directly into the layout shell via a skip link targeting `#main-content`, allowing keyboard and screen-reader users to bypass repetitive navigation elements on every route.
 
-## Next.js App Router and Layouts
+## Telemetry and Analytics Architecture
 
-The foundation of the Odys frontend is the `src/app/layout.tsx` file, which defines the root layout for the entire application. As a React Server Component, this layout renders on the server, providing the initial HTML structure before any client-side JavaScript loads.
+The client-side telemetry pipeline integrates multiple logging and monitoring layers without compromising rendering performance. Inside `RootLayout`, the `PostHogProvider` wraps the application children to capture product usage and feature flags. This is complemented by Vercel Analytics for privacy-safe anonymous page views and `SpeedInsights` for tracking Core Web Vitals such as Largest Contentful Paint (LCP), Interaction to Next Paint (INP), and Cumulative Layout Shift (CLS). 
 
-The `metadata` object within `src/app/layout.tsx` is crucial for SEO and social media sharing. It defines the application's title, description, `openGraph` properties (including `siteName`, `locale`, `type`, `authors`, and `publishedTime`), and `twitter` card details. This centralized metadata management ensures consistent branding and discoverability across various platforms. The `metadataBase` is set to `https://odys.com.br`, establishing the base URL for all relative metadata paths.
-
-Two distinct fonts, `Plus_Jakarta_Sans` and `Montserrat`, are loaded from `next/font/google`. These are configured as CSS variables (`--font-sans` and `--font-montserrat`) and applied to the `html` element, ensuring consistent typography throughout the application. The use of variable fonts allows for efficient loading and flexible styling.
-
-## Styling with Tailwind CSS and shadcn/ui
-
-Odys adopts a utility-first CSS approach using Tailwind CSS, as indicated by the `tailwindcss` dependency in `package.json` and the inclusion of `globals.css`. This methodology promotes rapid UI development and maintainability by composing styles directly in JSX.
-
-Complementing Tailwind CSS, the application integrates `shadcn/ui` components. Examples visible in `src/app/layout.tsx` include the `Toaster` component for displaying notifications and the `CookieBanner` for managing user consent. These components are built on top of Tailwind CSS and Radix UI, providing pre-styled, accessible, and customizable UI primitives that accelerate development while maintaining a cohesive design language.
-
-An inline script is embedded in the `<head>` of `src/app/layout.tsx` to prevent a "flash of unstyled content" (FOUC) when applying the user's saved theme preference. This script checks `localStorage` for `'odys-theme'` and immediately adds the `dark` class to the `documentElement` if the dark theme is preferred, ensuring the correct theme is applied before the page renders.
-
-## Analytics and Performance Monitoring
-
-The frontend incorporates several tools for monitoring user behavior and application performance:
-
-*   **PostHog**: Integrated via `PostHogProvider`, this tool is used for product analytics, allowing the team to understand user interactions and feature adoption.
-*   **Vercel Analytics**: The `<Analytics />` component from `@vercel/analytics/next` provides anonymous page-view counts, offering insights into overall traffic patterns without tracking individual user data.
-*   **Vercel Speed Insights**: The `<SpeedInsights />` component from `@vercel/speed-insights/next` collects real-user Core Web Vitals (such as LCP, INP, CLS). This data is crucial for identifying and resolving performance bottlenecks, ensuring a smooth user experience.
-
-This combination of tools provides a comprehensive view of both product usage and technical performance, allowing for data-driven improvements.
-
-## Accessibility Considerations
-
-A "Skip to main content" link is included at the beginning of the `<body>` in `src/app/layout.tsx`. This accessibility feature, styled to be `sr-only` (screen-reader only) by default, becomes visible on keyboard focus. It allows users navigating with keyboards or screen readers to bypass repetitive navigation elements and jump directly to the main content of any page, significantly improving usability for assistive technology users.
+Global notification banners are handled through `sonner` configured with `richColors` at the `top-right` position, while `CookieBanner` handles user consent states.
 
 ## Design decisions
 
-The choice of Next.js 16 with the App Router was driven by the desire to leverage React Server Components for improved initial load performance and better SEO. By rendering components on the server, the application can deliver fully formed HTML to the client, reducing the amount of JavaScript needed for the initial paint. This also simplifies data fetching patterns, as server components can directly access backend resources or API routes without client-side data fetching libraries.
+The choice of Next.js `16.2.4` with React `19.2.5` anchors the application on modern React concurrency models. By implementing a custom inline theme-detection script inside the `<head>`, the system avoids the common layout jitter associated with client-side hydration of dark mode preferences. 
 
-Tailwind CSS was selected for its utility-first philosophy, which promotes consistency and reduces the need for custom CSS. Paired with `shadcn/ui`, it provides a powerful combination for building a visually appealing and functional UI rapidly. `shadcn/ui` components offer a strong foundation of accessible and customizable elements, allowing developers to focus on application logic rather than re-implementing common UI patterns.
-
-The decision to include multiple analytics tools (PostHog, Vercel Analytics, Speed Insights) reflects a nuanced approach to data collection. PostHog focuses on detailed product usage, while Vercel's tools provide high-level page views and critical performance metrics. This separation allows for specialized insights without overburdening any single analytics platform. The inline script for theme application is a pragmatic solution to a common UI problem, prioritizing user experience by eliminating a potential visual flicker.
+Furthermore, separating analytics into product events (`PostHogProvider`), infrastructure telemetry (`Analytics`), and real-user performance tracking (`SpeedInsights`) isolates concerns, preventing any single SDK failure from stalling the entire rendering tree.
 
 ## Potential improvements
 
-1.  **Implement `(auth)/layout.tsx`**: The `src/app/(auth)/layout.tsx` file is currently missing. Implementing this layout would provide a dedicated structure for authentication-related pages, allowing for consistent branding, navigation, and potentially shared authentication logic or context providers specific to the authentication flow. This would centralize common elements for routes like login, registration, and password reset.
-2.  **Centralize Metadata Configuration**: The `title` and `description` fields are duplicated across the main `metadata` object, `openGraph`, and `twitter` objects in `src/app/layout.tsx`. While Next.js handles this, centralizing these values into a single constant or utility function would reduce redundancy and make future updates easier to manage. For example, defining `const defaultTitle = "Odys — Agenda online para profissionais de saúde e bem-estar";` and reusing it.
-3.  **Integrate Sentry for Error Monitoring**: The `package.json` lists `@sentry/nextjs` as a dependency, but it's not explicitly configured or used in `src/app/layout.tsx`. Integrating Sentry into the root layout or a dedicated error boundary component would enable comprehensive error tracking for both server and client components, providing valuable insights into production issues and improving application stability.
+1. **CSP Nonce Injection for Inline Scripts**: The theme-detection script inside `src/app/layout.tsx` relies on `dangerouslySetInnerHTML`. Implementing a cryptographic nonce generated per request would tighten security policies against potential XSS vectors.
+2. **Font Loading Optimization**: While `Plus_Jakarta_Sans` and `Montserrat` are imported via `next/font/google`, passing explicit font display swap properties or preloading critical subsets can eliminate FOUT (flash of unstyled text) on slower mobile connections.
+3. **ErrorBoundary Boundaries**: Wrapping the children inside `PostHogProvider` in `src/app/layout.tsx` with a React Error Boundary would prevent rendering crashes from propagating up to the root layout shell.
 
 ## References
 
-*   `src/app/layout.tsx`
-*   `package.json`
-*   `src/app/globals.css`
+- `src/app/layout.tsx`
+- `package.json`

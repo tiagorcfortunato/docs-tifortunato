@@ -1,56 +1,55 @@
 ---
-title: App Router
-description: How Odys uses the Next.js App Router, including server components, route groups, and the absence of middleware.
+title: "App Router"
+description: "How App Router is used: server components, route groups, no middleware"
 ---
 
 # App Router
 
-Odys leverages the Next.js App Router to structure its frontend, embracing modern React features like Server Components and a file-system-based routing paradigm. This architecture allows for efficient data fetching, improved performance, and a clear separation of concerns between server-rendered and client-interactive parts of the application.
+Odys leverages the Next.js App Router architecture to render public booking workflows, handle authenticated user sessions, and serve dynamic layouts entirely via React server components. Rather than relying on a complex Next.js middleware execution layer, request validation, cookie parsing, and session state are managed closer to the data fetching boundaries.
 
-## Overview
+## Structural Overview
 
-The App Router organizes the application into a hierarchical structure where folders define routes and special files (`page.tsx`, `layout.tsx`, `loading.tsx`, etc.) define UI for those routes. Odys primarily uses `page.tsx` for route-specific content and `layout.tsx` for shared UI across segments. A key characteristic of Odys's App Router implementation is its heavy reliance on Server Components for initial data fetching and rendering, minimizing client-side JavaScript where possible. The application also employs route groups, such as `(auth)`, to logically organize routes without affecting the URL path. Notably, Odys does not currently use Next.js middleware, opting instead to handle authentication and authorization checks directly within Server Components or API routes.
+The application entrypoint in `src/app/layout.tsx` establishes the root HTML skeleton, integrating the `Plus_Jakarta_Sans` and `Montserrat` Google fonts as CSS variables (`--font-sans` and `--font-montserrat`). This root layout also embeds analytics providers like `@vercel/analytics/next` and `@vercel/speed-insights/next`, alongside product tracking through `PostHogProvider` and client feedback via `Toaster`. 
 
-## Server Components
+To prevent layout shifts during client-side hydration, an inline script reads `odys-theme` from `localStorage` and appends the `dark` class to `document.documentElement` before the paint phase. A keyboard-accessible skip link (`#main-content`) is also injected at the top of the body for screen-reader and keyboard navigation.
 
-Server Components are fundamental to how Odys fetches and renders data. These components execute exclusively on the server, allowing direct database access and secure handling of sensitive logic without exposing it to the client.
+## Dynamic Professional Pages
 
-Consider the `src/app/p/[slug]/page.tsx` file, which renders a professional's public booking page. This entire page is a Server Component. It performs several data fetching operations directly:
+The core booking surface of the application resides in `src/app/p/[slug]/page.tsx`. This dynamic server component accepts a `slug` parameter via Next.js route parameters, queries the `professionals` table in the database, and renders a public-facing booking profile. If a professional record is inactive or missing, the component calls `notFound()` to trigger a standard 404 response.
 
-*   It queries the `professionals` table using Drizzle ORM (`db.select().from(professionals).where(eq(professionals.slug, slug)).limit(1)`) to retrieve the professional's details based on the `slug` parameter. This data is then used to populate the page's content, including the professional's name, profession, session details, and bio.
-*   The `generateMetadata` function, also a Server Component feature, fetches professional data to dynamically set the page's title, description, and Open Graph images, optimizing for SEO and social sharing.
-*   It interacts with Supabase (`createClient()`, `supabase.auth.getUser()`) to determine if the current visitor is logged in and, if so, whether they are the owner of the professional page (`user?.id === prof.userId`). This check influences the navigation links and the display of the `FollowButton`.
-*   If a logged-in user is not the owner, the page fetches their client data from the `clients` table (`db.select().from(clients).where(eq(clients.userId, user.id)).limit(1)`) to pre-fill the booking form, enhancing user experience.
-*   Related professionals are fetched from the `professionals` table based on the current professional's `profession`.
-*   Reviews for the professional are fetched by joining the `reviews` and `clients` tables (`db.select().from(reviews).innerJoin(clients, eq(reviews.clientId, clients.id)).where(eq(reviews.professionalId, prof.id))`) to display client names alongside their ratings and comments.
+The page executes several asynchronous queries in parallel or sequence to construct the view:
+- It initializes a Supabase server client via `createClient()` to inspect whether the authenticated user visiting the page is the profile owner (`isOwner`), comparing `user.id` against `prof.userId`.
+- If the visitor is an authenticated client rather than the owner, it queries the `clients` table using `clients.userId` to pre-fill form data for the `BookingWidget`.
+- It fetches peer professionals sharing the same `profession` category, filtering out the current profile and limiting the output to four related cards.
+- It calculates aggregate review statistics by joining the `reviews` and `clients` tables, computing average star ratings and total reviews.
 
-This approach centralizes data fetching and rendering on the server, reducing the amount of client-side JavaScript and improving initial page load performance. Client-side interactivity, such as the `BookingWidget` and `FollowButton`, is then added using Client Components, which are explicitly marked with the `"use client"` directive (though not shown in the provided `page.tsx` code, these are typically imported from separate files).
+```tsx
+export default async function BookingPage({ params }: Props) {
+  const { slug } = await params
+  const [prof] = await db
+    .select()
+    .from(professionals)
+    .where(eq(professionals.slug, slug))
+    .limit(1)
 
-The root `src/app/layout.tsx` also functions as a Server Component, defining the global HTML structure, applying global CSS (`globals.css`), and integrating fonts (`Plus_Jakarta_Sans`, `Montserrat`). It also defines global `metadata` for the application, including default `title`, `description`, and Open Graph/Twitter card details. Additionally, it integrates global UI components such as `Toaster` for notifications and `CookieBanner` for consent management. For accessibility, a 'Skip to main content' link is included to assist keyboard and screen-reader users. It also includes third-party analytics and performance monitoring tools like Vercel Analytics and Speed Insights, and PostHog for product analytics, all rendered on the server. A small inline script is used with `dangerouslySetInnerHTML` to prevent a flash of unstyled content by applying the saved theme before the page renders.
-
-## Route Groups
-
-Odys uses route groups to organize parts of the application without affecting the URL structure. The primary example is the `(auth)` route group, which would typically contain routes related to user authentication, such as login, registration, and password recovery. The specific layout file `src/app/(auth)/layout.tsx` is currently missing from the codebase. The existence of the `(auth)` folder indicates an intention to group these routes logically, allowing for a dedicated layout or specific server-side logic to be applied to all routes within this group, such as redirecting unauthenticated users or providing a consistent authentication UI.
-
-## Absence of Middleware
-
-Odys does not implement Next.js middleware. Instead, authentication and authorization checks are handled directly within the Server Components themselves or within API routes. For instance, in `src/app/p/[slug]/page.tsx`, the `supabase.auth.getUser()` call directly checks the user's session to determine `isOwner` status. This design choice simplifies the request lifecycle by avoiding an additional layer of processing that middleware would introduce. It means that each Server Component or API route is responsible for its own access control, fetching user data as needed.
+  if (!prof || !prof.active) notFound()
+  // ...
+}
+```
 
 ## Design Decisions
 
-The decision to heavily rely on Server Components for data fetching and rendering stems from a desire to maximize performance and simplify the data access layer. By fetching data directly from the database within `page.tsx` files, Odys avoids the need for a separate API layer for initial page loads, reducing network roundtrips and complexity. This also allows for direct, secure access to the Drizzle ORM and Supabase authentication utilities without exposing database credentials or sensitive logic to the client.
+The decision to exclude Next.js middleware from the routing configuration simplifies the deployment topology and avoids edge runtime limitations when connecting directly to PostgreSQL instances via Drizzle and Supabase. Authentication checks and role gating happen explicitly inside individual page components and API endpoints (such as `/api/account`, `/api/booking`, and `/api/ai/chat`), keeping authorization logic colocated with the data operations it protects.
 
-The use of route groups like `(auth)` is a structural choice aimed at improving code organization. It allows developers to group related routes and apply shared layouts or logic to them, even if a specific layout file for `(auth)` is not yet implemented. This promotes modularity and makes the project structure easier to navigate.
+Furthermore, caching and metadata generation are decoupled. The `generateMetadata` function inside `src/app/p/[slug]/page.tsx` independently queries the database for the professional's name, bio, and avatar to construct OpenGraph tags and page titles dynamically before rendering the HTML body.
 
-The absence of Next.js middleware reflects a preference for a more direct approach to authentication and authorization. Rather than intercepting all requests at the edge, Odys performs these checks contextually within the Server Components or API routes that require them. This can simplify debugging and ensure that security logic is tightly coupled with the resources it protects, though it requires careful implementation in each relevant component.
+## Potential improvements
 
-## Potential Improvements
-
-1.  **Optimize Database Queries for Related Professionals**: In `src/app/p/[slug]/page.tsx`, the `allRelated` query fetches all professionals of a given `profession` from the `professionals` table. The filtering (`filter(p => p.slug !== slug && p.id !== prof.id)`) and slicing (`slice(0, 4)`) to get related professionals are performed in memory after fetching all results. This could be optimized by incorporating the filtering and limiting directly into the Drizzle ORM query, reducing the amount of data transferred from the database and processed on the server.
-2.  **Implement `(auth)` Route Group Layout**: The `(auth)` route group exists in the file structure, indicating an intention to group authentication-related routes. However, the `src/app/(auth)/layout.tsx` file is not found. Implementing this layout would provide a dedicated and consistent UI wrapper for all authentication pages (e.g., login, register), allowing for shared components, styling, or even pre-authentication checks specific to these routes, improving maintainability and user experience.
-3.  **Centralize User Role/Ownership Logic**: The `isOwner` check in `src/app/p/[slug]/page.tsx` is performed directly within the `BookingPage` component and then used for conditional rendering in multiple places. As the application grows, centralizing this logic into a reusable hook or a dedicated context provider could improve code readability, reduce duplication, and make it easier to manage user roles and permissions across different parts of the application.
+- **Centralize Owner and Client Checks:** In `src/app/p/[slug]/page.tsx`, the Supabase auth call and subsequent client table lookup happen directly inside the component body. Moving these checks into a shared helper function or layout wrapper would reduce code duplication across sibling route segments.
+- **Consolidate Font Declarations:** The root layout in `src/app/layout.tsx` initializes both `Plus_Jakarta_Sans` and `Montserrat` fonts manually. Extracting these font loaders into a dedicated typography module would clean up the root layout file.
+- **Optimize Related Professional Queries:** The query for related professionals in `src/app/p/[slug]/page.tsx` fetches all records matching the profession and filters them in memory (`allRelated.filter(...)`). Pushing this filtering and limiting logic directly into the Drizzle query builder using `.not()` and `.limit()` operators would reduce database payload overhead.
 
 ## References
 
-*   `src/app/layout.tsx`
-*   `src/app/p/[slug]/page.tsx`
+- `src/app/layout.tsx`
+- `src/app/p/[slug]/page.tsx`
