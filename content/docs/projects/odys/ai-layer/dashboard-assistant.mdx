@@ -1,36 +1,43 @@
 ---
-title: "AI Assistant"
-description: "In-dashboard AI chat"
+title: "Dashboard Assistant"
+description: "In-dashboard AI chat implementation"
 ---
 
-# AI Assistant
+# Dashboard Assistant
 
-The AI Assistant page provides professionals with a conversational interface to access key business insights—such as upcoming appointments, client no-show trends, and revenue summaries—without navigating multiple dashboard sections. Built on a function-calling LLM pipeline, it translates natural language queries into structured data retrieval, delivering accurate, context-aware responses grounded in real-time database records.
+The in-dashboard assistant endpoint located at `src/app/api/ai/chat/route.ts` provides conversational business insights directly to professionals using `odys`. By orchestrating LLM function calling against local database records, this layer translates raw transactional data into actionable operational summaries regarding appointments, revenue, and client attendance.
 
 ## Overview
 
-The assistant operates through a two-phase LLM interaction: first, the model decides which data tool to invoke based on the user’s query; then, after executing the relevant database query, it generates a final response. This architecture ensures factual consistency by preventing the model from hallucinating numbers. The system leverages `drizzle-orm` to query a schema with 10 tables—including `appointments`, `clients`, and `professionals`—and is protected by rate limiting and plan-based access control. Three core tools power the assistant: `get_stats`, `get_upcoming`, and `get_no_show_clients`, each mapped to specific analytical intents.
+Operating within a Next.js environment running React `19.2.5` and Drizzle `^0.45.2`, the assistant interacts with core database tables such as `appointments` and `clients`. Access is strictly governed by the professional's subscription tier. The system requires users to hold a plan level that permits the assistant feature, evaluated through `canUseFeature()`. Furthermore, requests are bounded by a Redis-backed rate limiter configured under the prefix `rl:ai-chat`, permitting `20` requests per `1 h` window per authenticated user ID rather than IP address.
 
-The `/api/ai/chat` endpoint handles all interactions, enforcing authentication via `getUser()` and authorization through `canUseFeature()`, which restricts access to Pro and Premium plans. Rate limiting is applied per user ID using `getAiChatLimiter()`, allowing 20 requests per hour—configured in the `rateLimits` object under `aichat`. The LLM backend is Groq’s `llama-3.3-70b-versatile`, chosen for low-latency function calling.
+## Request Lifecycle and Tool Execution
 
-## Design decisions
+When a client initiates a POST request to `/api/ai/chat`, the route handler first verifies the session via `getUser()` and fetches the corresponding professional entity via `getProfessional()`. If validation passes, the system inspects the request body for an array of `messages`. These messages, prefixed by a Portuguese system prompt (`SYSTEM_PROMPT`), are passed to `chatWithFallback()`.
 
-The system uses a **two-call LLM pattern** to separate tool selection from response generation. This avoids inlining raw data into the first prompt, preserving token budget and reducing cost. Tool responses are injected as `tool`-role messages, ensuring the final LLM pass can synthesize results without reprocessing the full context.
+Three specific tools are exposed to the model: `get_stats`, `get_upcoming`, and `get_no_show_clients`. 
+- `get_stats` queries all appointments over a six-month window using `subMonths()` and `startOfMonth()`, filtering out pending or rejected states while calculating global totals, no-show rates, and completed revenues in BRL based on `professional.sessionPrice`.
+- `get_upcoming` performs an inner join between `appointments` and `clients`, constraining results to a seven-day window from the current date.
+- `get_no_show_clients` uses aggregate Drizzle expressions like `sql<number>` combined with `filter (where ${appointments.status} = 'no_show')` to build a ranked list of clients with the highest absence counts.
 
-Tool definitions are **intentionally narrow**, each serving a distinct query class. For example, `get_stats` handles aggregate trends, while `get_no_show_clients` is reserved for client-specific rankings. This prevents ambiguous tool routing and aligns with the system prompt’s explicit dispatch rules.
+If the LLM responds with tool calls, the server executes the corresponding database queries, appends the serialized results as tool message parameters, and invokes `chatWithFallback()` a second time to synthesize the final response.
 
-Data fetching is **batched per time window**: `getStats()` retrieves all appointments from the last six months in one query, then computes monthly breakdowns in memory. This reduces database round-trips compared to one query per month, trading minimal memory overhead for significantly lower latency.
+## Design Decisions
 
-## Potential improvements
+The decision to route rate limiting through `user.id` instead of client IP addresses prevents multi-tenant office environments sharing a single NAT gateway from exhausting each other's quotas. Additionally, multi-turn conversation support is handled by passing raw chat histories directly from the request payload, avoiding server-side conversation state persistence in the database for transient chat threads. This keeps the schema lean, avoiding the need for dedicated conversation persistence tables while letting the client manage its active chat view state.
 
-The `getStats()` function computes monthly aggregates client-side, but **moving this to SQL** would improve performance. For example, using `date_trunc('month', starts_at)` in a `GROUP BY` clause (via Drizzle’s `sql` template) could shift the work to PostgreSQL, reducing data transfer and simplifying logic.
+## Potential Improvements
 
-The `get_no_show_clients()` query lacks a minimum appointment threshold, potentially surfacing clients with 1 session and 1 no-show. Adding a `HAVING count(*) >= 2` clause would make the ranking more meaningful by filtering out statistically insignificant cases.
-
-The system prompt mandates strict output formatting for no-show responses, but **there’s no runtime validation** of the final reply. A malformed LLM output could break UX expectations. Wrapping the second LLM call in a retry loop with a stricter `response_format` or post-hoc parsing would increase robustness.
+- **Persist Chat Sessions**: The handler currently accepts an arbitrary `messages` array from the client payload on every request without storing history in the database. Adding a dedicated chat history table in `src/app/api/ai/chat/route.ts` would allow professionals to retain context across browser sessions and dashboard reloads.
+- **Abstract Tool Dispatching**: In `src/app/api/ai/chat/route.ts`, tool names are matched inside a long `if/else` chain (`call.function.name === "get_stats"`). Migrating this dispatch logic to a lookup map keyed by tool name would simplify scaling as new diagnostic tools are introduced.
+- **Typed Tool Validation**: Tool arguments returned by the LLM are passed directly to database helpers without runtime schema validation. Integrating a validation library like Zod inside `src/app/api/ai/chat/route.ts` before executing queries would protect against malformed parameters.
 
 ## References
 
 - `src/app/api/ai/chat/route.ts`
-- `lib/db/schema.ts` (implicit via `appointments`, `clients`)
-- `lib/plan-guard.ts` (via `canUseFeature`)
+- `src/lib/llm`
+- `src/lib/api`
+- `src/lib/plan-guard`
+- `src/lib/ratelimit`
+- `src/lib/db`
+- `src/lib/db/schema`
