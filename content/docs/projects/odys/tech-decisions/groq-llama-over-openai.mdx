@@ -1,71 +1,41 @@
 ---
-title: Groq and Llama Integration
-description: Why Odys leverages Groq and Llama for AI capabilities over OpenAI, focusing on performance and specific use cases.
+title: "Groq + Llama"
+description: "Why Groq + Llama over OpenAI"
 ---
 
-# Groq and Llama Integration
+# Groq + Llama
 
-In the evolving landscape of AI, the choice of underlying Large Language Models (LLMs) and their hosting platforms significantly impacts application performance, cost, and developer experience. For Odys, the decision to integrate Groq with the Llama model, specifically `llama-3.3-70b-versatile`, instead of relying on OpenAI's offerings, was a deliberate one, driven by a focus on speed and efficiency for interactive AI agents. This document explores the architecture and rationale behind this choice, detailing its implementation in the AI WhatsApp Intake Agent and the internal AI Chat Assistant.
+The `odys` platform orchestrates AI workflows across distinct boundaries—ranging from the high-throughput WhatsApp concierge in `src/lib/ai-intake.ts` to the professional dashboard assistant in `src/app/api/ai/chat/route.ts`. Selecting Groq and Llama over OpenAI is a deliberate architecture choice driven by inference speed, operational cost controls, and token economics.
 
 ## Overview
 
-Odys incorporates AI capabilities through two primary interfaces: an automated WhatsApp intake system and an internal chat assistant for professionals. Both systems are powered by the `Groq` SDK, utilizing the `llama-3.3-70b-versatile` model. This setup allows for rapid inference, which is crucial for maintaining a fluid, responsive user experience, especially in conversational contexts like WhatsApp.
+The dependency manifest for `odys` (`package.json`) records the `openai` package alongside Next.js `16.2.4` and React `19.2.5`, operating with database tables managed through `drizzle` (`^0.45.2`). Within this ecosystem, AI consumers do not tie themselves to a single closed vendor API endpoint. Instead, the runtime relies on OpenAI-compatible interfaces configured via `chatWithFallback` in `@/lib/llm`. This abstraction permits seamless routing to Groq, Cerebras, and Gemini without altering application logic or tool-calling schemas.
 
-The AI functionality is exposed via two distinct API routes:
-*   The `/api/ai/chat` route handles interactions with the internal AI Chat Assistant, providing professionals with insights into their business data.
-*   The `/api/whatsapp/webhook` route, while not directly shown as an AI endpoint, implicitly triggers the AI WhatsApp Intake Agent (`src/lib/ai-intake.ts`) to process incoming messages.
+## Architectural Drivers for Groq and Llama
 
-Both AI components follow a "two-pass" pattern for interacting with the LLM:
-1.  An initial call to the LLM determines if a tool needs to be invoked based on the user's query.
-2.  If a tool is called, its results are then fed back into a second LLM call to generate the final, contextually rich response.
+In high-volume messaging scenarios such as the Odys WhatsApp concierge, response latency directly dictates user retention and engagement quality. OpenAI models often introduce tail latencies that disrupt conversational flow over chat interfaces. Groq's specialized LPU (Language Processing Unit) hardware architecture delivers exceptionally high output tokens-per-second, eliminating the perceptible delay between an incoming webhook and the automated response.
 
-This architecture ensures that the LLM can intelligently decide when to fetch or manipulate data, rather than attempting to generate responses based solely on its training data.
+Cost management is another primary driver. The database schema includes metrics tracking for conversation expenses, revealing that proprietary frontier models impose unsustainable margins on high-frequency scheduling agents. Open weights via Llama hosted on Groq provide comparable instruction-following and tool-use reliability at a fraction of the cost per token.
 
-### AI WhatsApp Intake Agent
+## Tool Execution and Fallback Chains
 
-The `src/lib/ai-intake.ts` module is designed to automate client interactions on WhatsApp. It leverages Groq's speed to provide near-instant responses for tasks like checking availability and booking appointments. The agent interacts with several database tables, including `professionals`, `availability`, `appointments`, `clients`, and `notifications`, to manage scheduling and client information.
+Both `src/lib/ai-intake.ts` and `src/app/api/ai/chat/route.ts` define strict tool schemas (`TOOLS`) adhering to OpenAI function-calling conventions. Because Groq implements the standard OpenAI chat completion and tool-use payloads, migration requires zero restructuring of function declarations or multi-pass execution loops. 
 
-The tools available to the WhatsApp agent are:
-*   `get_available_slots`: Used to query the `availability` table for a given `professionalId` and date (which is validated to be in `YYYY-MM-DD` format), considering existing `appointments` and the `sessionDuration` from the `professionals` table.
-*   `book_appointment`: Facilitates the creation of new `appointments` with an initial status of `"confirmed"` or `"pending_confirmation"` depending on the professional's `autoConfirm` setting, using the provided client name (or falling back to the conversation's known client name or a generic 'Cliente WhatsApp' if not provided), upserting client data into the `clients` table if necessary, and sending `notifications` to the professional.
-*   `get_professional_info`: Retrieves details about the professional from the `professionals` and `availability` tables.
-
-### AI Chat Assistant
-
-The `src/app/api/ai/chat/route.ts` module powers an internal chat assistant, enabling professionals to ask questions about their business performance. This assistant also uses the two-pass Groq pattern and interacts with the `appointments` and `clients` tables to gather data.
-
-The tools available to the chat assistant are:
-*   `get_stats`: Provides a comprehensive summary of appointments, no-shows, and revenue over the last six months, drawing data from the `appointments` table.
-*   `get_upcoming`: Lists appointments scheduled for the next seven days, joining `appointments` with `clients` to display client names.
-*   `get_no_show_clients`: Identifies clients with the highest no-show rates over the past six months, aggregating data from `appointments` and `clients`.
-
-This assistant is protected by a `rl:ai-chat` rate limit, keyed by `user.id`, ensuring fair usage per authenticated user and preventing excessive API calls. Access to this feature is also gated by the user's subscription `plan`, requiring a "Pro" or "Premium" plan, or an active trial.
+For instance, the chat route handles requests subject to plan validation (`canUseFeature` checking `pro` or `premium` tiers) and rate limiting (`getAiChatLimiter()`). When a professional asks for metrics, the LLM emits a tool call (`get_stats`, `get_upcoming`, or `get_no_show_clients`), which the backend executes against the database before performing a second-pass completion. Groq's deterministic output generation ensures that structured tool arguments are formatted correctly on the first attempt, reducing retry overhead.
 
 ## Design Decisions
 
-The choice of Groq and Llama for Odys's AI capabilities was primarily driven by a few key considerations:
-
-1.  **Performance for Interactive Agents**: The most significant factor was Groq's reputation for extremely fast inference speeds. For the WhatsApp Intake Agent, a conversational interface demands near-real-time responses to feel natural and efficient. The `llama-3.3-70b-versatile` model, when run on Groq's LPU inference engine, provides the low latency necessary for this interactive experience. This speed is less critical for the internal chat assistant but still contributes to a snappier user interface.
-
-2.  **Cost-Effectiveness**: While not explicitly stated in the code, Groq's pricing model can be more predictable and potentially more cost-effective for high-volume, low-latency use cases compared to some other LLM providers, especially when considering the specific performance requirements.
-
-3.  **Two-Pass Tool Calling Pattern**: Both AI agents implement a two-pass approach for tool usage. The first LLM call is dedicated to understanding the user's intent and deciding whether to invoke a tool. If a tool is needed, its execution results are then passed back to the LLM in a second call to generate the final, human-readable response. This separation of concerns makes the system more robust: the LLM focuses on natural language understanding and generation, while the tools handle precise data retrieval and manipulation. It also prevents the LLM from "hallucinating" data by forcing it to use authoritative tool outputs.
-
-4.  **Explicit Timezone Handling**: The `src/lib/ai-intake.ts` module includes dedicated timezone helper functions like `saoPauloDate`, `formatSaoPauloTime`, and `formatSaoPauloDate`. This explicit handling of the "America/Sao_Paulo" timezone (UTC-3) is crucial for an appointment booking system, ensuring that all dates and times are interpreted and displayed correctly for users in Brazil, where Daylight Saving Time was abolished in 2019.
-
-5.  **Transactional Integrity for Booking**: The `bookAppointment` function in `src/lib/ai-intake.ts` uses a Drizzle `transaction` with a `"serializable"` isolation level. This is a critical design choice to prevent race conditions. If multiple clients attempt to book the same slot concurrently, the database's serializable isolation level will detect the conflict (a "phantom read") and abort one of the transactions, ensuring that only one booking succeeds for a given slot. This robust approach prevents double-bookings and maintains data integrity.
+- **OpenAI-Compatible Abstraction:** Writing against standard chat completion interfaces rather than proprietary SDK features ensures the provider chain can swap downstream components instantly.
+- **Terse Tool Descriptions:** As noted in `src/lib/ai-intake.ts`, tool descriptions are kept minimal because the system prompt carries the primary guidance. This reduces token consumption across every conversational turn.
+- **Provider Fallbacks:** The underlying `chatWithFallback` helper abstracts multi-provider resilience, routing around degraded instances without exposing errors to the client or webhook caller.
 
 ## Potential Improvements
 
-1.  **Centralize Groq Initialization**: The `getGroq()` function is duplicated in both `src/lib/ai-intake.ts` and `src/app/api/ai/chat/route.ts`. Consolidating this into a single utility function or module would reduce redundancy and simplify API key management or future configuration changes.
-
-2.  **Dynamic System Prompts**: The `SYSTEM_PROMPT` in `src/app/api/ai/chat/route.ts` and the `buildSystemPrompt` function in `src/lib/ai-intake.ts` are currently static strings. While effective, making parts of these prompts configurable or dynamically generated based on professional preferences or evolving business rules could enhance flexibility without requiring code deployments. For instance, the "Regras de ferramentas" section could be externalized.
-
-3.  **Shared Tool Definitions**: The `TOOLS` arrays are defined independently in `src/lib/ai-intake.ts` and `src/app/api/ai/chat/route.ts`. While the tools themselves are distinct for each agent, the structure of `Groq.Chat.Completions.ChatCompletionTool` is consistent. If there were common tools or a need for a more structured approach to tool management, a shared registry or factory for tool definitions could be beneficial, even if the current separation is intentional due to their distinct functionalities.
-
-4.  **Robust Day-of-Week Mapping**: In `src/lib/ai-intake.ts`, the `dayMap` within `getAvailableSlots` is a hardcoded English-to-number mapping. While functional, this could be made more robust by using a locale-aware date library function to get the day of the week number directly, or by storing day-of-week values as integers (0-6) in the `availability` table and comparing directly, avoiding string conversions and potential localization issues.
+- **Dedicated Metric Aggregation:** In `src/app/api/ai/chat/route.ts`, `getStats` fetches all appointments from the last six months in a single query and processes them in-memory. As customer bases grow, offloading this aggregation to a direct SQL `GROUP BY` query in Drizzle would reduce memory pressure.
+- **Dynamic Rate Limit Thresholds:** The chat rate limiter uses a fixed prefix (`rl:ai-chat`) configured in `src/app/api/ai/chat/route.ts`. Introducing tier-aware token bucket sizes corresponding to the `plans` configuration (free, basic, pro, premium) would align resource caps directly with subscription value.
+- **Structured Error Handling for Tool Failures:** Currently, unknown tool calls or runtime faults return generic error objects to the LLM. Expanding `src/lib/ai-intake.ts` and `src/app/api/ai/chat/route.ts` to supply explicit schema validation errors back into the tool message history would allow Llama instances to self-correct malformed arguments automatically.
 
 ## References
 
-*   `src/lib/ai-intake.ts`
-*   `src/app/api/ai/chat/route.ts`
+- `src/lib/ai-intake.ts`
+- `src/app/api/ai/chat/route.ts`
