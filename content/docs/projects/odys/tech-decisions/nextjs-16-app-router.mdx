@@ -1,66 +1,37 @@
 ---
-title: Next.js 16 App Router
-description: Why Next.js 16 App Router over alternatives
+title: "Next.js 16 App Router"
+description: "Why Next.js 16 App Router over alternatives"
 ---
 
 # Next.js 16 App Router
 
-Odys relies on Next.js `16.2.4` as its foundational web framework, specifically embracing the App Router paradigm. This architectural choice significantly shapes how data is fetched, rendered, and mutated across the application, influencing both developer experience and end-user performance. This document explores the rationale behind adopting the App Router, its implications for the Odys codebase, and areas for future refinement.
+Modern web engineering often requires weighing the stability of mature runtimes against the bleeding edge of component paradigms. `odys` operates on Next.js `16.2.4` and React `19.2.5`, anchoring its architecture in the App Router model to unify server rendering, layout state, and route handlers. Choosing this stack shapes how database interactions, third-party instrumentations, and security boundaries are structured across route handlers present in the codebase.
 
 ## Overview
 
-The Next.js App Router represents a fundamental shift in how web applications are built, moving towards a more integrated server-client model. Instead of strictly separating client-side React components from server-side API endpoints, the App Router allows for the co-location of server logic directly within React components. This enables developers to define server components that render on the server and server actions that execute server-side code directly from client components, blurring the traditional lines between frontend and backend.
+The choice of Next.js `16.2.4` with React `19.2.5` forms the primary interface layer for `odys`, interacting directly with a Drizzle ORM (`^0.45.2`) and Supabase (`^2.100.1`) persistence tier. Rather than maintaining a decoupled single-page application and a separate backend service, the project co-locates route handlers and server components. By leveraging the App Router, client bundles remain lean while server-side data fetching utilizes direct database connections.
 
-For Odys, this means that interactions with its `10` Drizzle ORM-managed database tables—such as `professionals`, `appointments`, `clients`, and `messages`—can often occur directly within server components or via server actions, reducing the need for explicit API routes for every data operation. While Odys still maintains `23` distinct API routes for specific functionalities like `/api/booking`, `/api/follows`, and `/api/stripe/webhook`, the App Router provides an alternative, often simpler, path for data handling. Odys also utilizes `resend` for reliable email delivery, handling transactional emails and notifications. The framework also integrates seamlessly with security configurations, as seen in `next.config.ts`, where global `securityHeaders` are applied, including a Content Security Policy (CSP) designed to mitigate various web vulnerabilities.
+## Security Architecture and Edge Headers
 
-## Server Components and Data Fetching
+Security configurations in `next.config.ts` enforce strict response headers across all paths (`/:path*`). The application establishes a comprehensive Content Security Policy (currently in Report-Only mode via `Content-Security-Policy-Report-Only`), allowing script execution and asset loading only from trusted origins like Stripe (`js.stripe.com`), PostHog (`us.i.posthog.com`), and Supabase storage buckets. 
 
-A core tenet of the App Router is the introduction of Server Components. These components render exclusively on the server, allowing direct access to backend resources like databases or file systems without exposing sensitive credentials to the client. For Odys, this translates into a streamlined data fetching strategy. Instead of writing a separate API route to fetch a professional's details from the `professionals` table, a server component can directly query the database using Drizzle ORM. This approach reduces client-side JavaScript bundles, as the data fetching logic and initial rendering happen entirely on the server, sending only the resulting HTML to the browser. This improves initial page load times and perceived performance for users.
+The configuration explicitly blocks clickjacking by setting `X-Frame-Options` to `DENY` and prevents MIME-type confusion attacks with `X-Content-Type-Options: nosniff`. Furthermore, browser APIs are restricted through `Permissions-Policy`, disabling camera, microphone, and geolocation while reserving payment access for Stripe. Error tracking and telemetry are integrated via `@sentry/nextjs` (`^10.50.0`), utilizing a `tunnelRoute` at `/monitoring` to bypass client-side ad-blockers.
 
-## Server Actions and Mutations
+## Design Decisions
 
-Complementing Server Components are Server Actions, which provide a mechanism to execute server-side code directly from client components. This is particularly useful for handling form submissions and data mutations. For instance, when a user updates their profile or creates a new `clientNote`, a Server Action can directly interact with the `professionals` or `clientNotes` tables. This eliminates the need to define a separate API route and write client-side fetching logic (e.g., using `fetch` or `axios`) for every mutation. The App Router handles the network request and revalidation automatically, simplifying the development workflow and reducing boilerplate. While Odys has `23` API routes, many of which handle mutations (e.g., `POST /api/booking`, `PATCH /api/appointments/[id]`), Server Actions offer a more integrated alternative for new features or refactoring existing ones.
+Selecting Next.js over alternative frontend frameworks stems from the requirement for built-in routing, server-side execution of AI tooling, and tight integration with Vercel infrastructure. 
 
-## Routing and Layouts
-
-The App Router's file-system-based routing, where folders define routes and special files like `page.tsx` and `layout.tsx` define UI, provides a clear and intuitive structure. This colocation of routing, UI, and data logic within the same directory makes it easier to understand the application's structure and manage related files. Layouts allow for shared UI across multiple routes, ensuring consistency and reducing duplication.
-
-## Performance and Caching
-
-Next.js, with the App Router, offers sophisticated caching mechanisms. This includes request memoization, which prevents duplicate data fetches within a single render pass, and a data cache that can store the results of `fetch` requests or database queries. These features are crucial for optimizing the performance of data-intensive applications like Odys, where information from tables like `appointments` or `messages` might be displayed across various parts of the application.
-
-## Security Headers
-
-The `next.config.ts` file demonstrates a commitment to application security by defining a comprehensive set of `securityHeaders`. These headers, including `X-Frame-Options: DENY` to prevent clickjacking and `X-Content-Type-Options: nosniff` to mitigate MIME type sniffing attacks, are applied globally to all responses. The Content Security Policy (CSP), initially in `Content-Security-Policy-Report-Only` mode, is meticulously crafted to allow only trusted sources for scripts, styles, images, and other resources, covering services like Stripe, Supabase, Sentry, PostHog, and Vercel Analytics. This proactive approach helps protect users from various client-side attacks.
-
-## Monitoring and Observability
-Odys integrates Sentry for robust error monitoring and performance insights, configured via `withSentryConfig` in `next.config.ts`. This setup includes `widenClientFileUpload` to upload a larger set of source maps for prettier stack traces, a `tunnelRoute` at `/monitoring` to route browser requests through a Next.js rewrite (circumventing ad-blockers), `automaticVercelMonitors` for automatic instrumentation of Vercel Cron Monitors, and `treeshake` options to reduce bundle size by removing Sentry debug logging.
-
-## Rate Limiting
-Odys implements rate limiting using `@upstash/ratelimit` backed by `@upstash/redis`. This helps protect backend resources from abuse and ensures fair usage across the application.
-
-## Design decisions
-
-The decision to adopt Next.js `16.2.4` with the App Router was driven by several key factors:
-
-1.  **Performance Optimization**: The ability to render components entirely on the server and stream HTML to the client significantly improves initial page load performance and reduces the amount of JavaScript shipped to the browser. This is critical for a user-facing application like Odys, where a fast initial experience is paramount.
-2.  **Simplified Data Flow**: Server Components and Server Actions offer a more direct and unified way to interact with backend data. This reduces the mental overhead of managing separate API layers for every data operation, allowing developers to think more holistically about data fetching and mutations.
-3.  **Developer Experience**: The file-system-based routing and colocation of logic enhance the developer experience by making the codebase more organized and easier to navigate. The framework's conventions guide developers towards a consistent structure.
-4.  **Integrated Security**: Next.js provides a clear mechanism in `next.config.ts` to define and apply `securityHeaders` globally, centralizing security configurations and ensuring they are consistently enforced across the application.
-
-However, this choice also comes with trade-offs:
-
-*   **Learning Curve**: The App Router introduces a new mental model for distinguishing between Server and Client Components, which can require an adjustment period for developers accustomed to traditional React applications.
-*   **CSP Limitations**: As noted in `next.config.ts`, the current Next.js architecture unfortunately necessitates `'unsafe-inline'` and `'unsafe-eval'` in the `script-src` directive of the CSP. While the policy is in report-only mode, this is a known compromise that prevents a truly strict CSP posture for scripts.
-*   **Debugging Complexity**: Debugging server-side code within components can sometimes be more challenging than debugging traditional client-side code or dedicated API routes, requiring different tools and approaches.
+- **Co-located API Routes**: Having API routes inside the Next.js directory avoids CORS overhead and simplifies type sharing between database schemas and request validation layers.
+- **Server Components by Default**: React `19.2.5` enables deep server component integration, preventing sensitive logic from leaking into client bundles.
+- **Sentry and PostHog Integration**: Wrapping the configuration with `withSentryConfig` ensures automated source map uploads and performance monitoring, while keeping runtime overhead minimal through tree-shaking options (`removeDebugLogging: true`).
 
 ## Potential improvements
 
-1.  **Strengthen Content Security Policy**: The `next.config.ts` explicitly mentions the need for `'unsafe-inline'` and `'unsafe-eval'` in the `script-src` due to Next.js's current architecture. As Next.js evolves, it would be beneficial to investigate if newer versions or alternative configurations allow for a nonce-based CSP or other mechanisms to remove these directives, thereby achieving a stricter and more secure `script-src` policy.
-2.  **Refactor API Routes to Server Actions**: With `23` existing API routes, there's an opportunity to evaluate if some of the mutation-focused routes, such as `/api/booking` (POST) or `/api/clients/notes` (POST), could be refactored into Server Actions. This would simplify the client-side interaction, reduce boilerplate, and potentially consolidate related logic directly within the components that trigger these actions.
-3.  **Implement Granular Caching and Revalidation**: The App Router offers powerful caching capabilities. For data that changes frequently, such as `appointments` or `messages`, exploring `revalidatePath` or `revalidateTag` could provide more granular control over data freshness. This would allow specific data segments to be revalidated only when necessary, optimizing performance without sacrificing data accuracy.
+- **Enforce Content Security Policy**: The current security header configuration in `next.config.ts` applies the policy under `Content-Security-Policy-Report-Only`. Transitioning this header to `Content-Security-Policy` after monitoring violation logs will actively block unauthorized script injections.
+- **Refine Webpack Tree-Shaking**: In `next.config.ts`, the `sentry` webpack configuration includes `widenClientFileUpload: true`, which increases build times. Tuning this parameter or selectively disabling source map uploads for non-production environments can accelerate local compilation.
+- **Granular Permissions-Policy**: The `Permissions-Policy` header in `next.config.ts` broadly disables camera and microphone globally. Auditing individual route requirements could allow even stricter runtime sandboxing if specific admin flows require hardware access.
 
 ## References
 
-*   `package.json`
-*   `next.config.ts`
+- `package.json`
+- `next.config.ts`
