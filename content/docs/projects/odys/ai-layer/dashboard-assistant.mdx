@@ -1,36 +1,41 @@
 ---
-title: "AI Assistant"
-description: "In-dashboard AI chat"
+title: "Dashboard Assistant"
+description: "In-dashboard AI chat implementation"
 ---
 
-# AI Assistant
+# Dashboard Assistant
 
-The AI Assistant page provides professionals with a conversational interface to access key business insights—such as upcoming appointments, client no-show trends, and revenue summaries—without navigating multiple dashboard sections. Built on a function-calling LLM pipeline, it translates natural language queries into structured data retrieval, delivering accurate, context-aware responses grounded in real-time database records.
+The dashboard assistant integrates conversational intelligence directly into the management interface, enabling professionals to query their scheduling data, analyze attendance patterns, and review financial metrics using natural language. Located at `src/app/api/ai/chat/route.ts`, the system bridges user requests with operational database tables through structured tool invocation.
 
 ## Overview
 
-The assistant operates through a two-phase LLM interaction: first, the model decides which data tool to invoke based on the user’s query; then, after executing the relevant database query, it generates a final response. This architecture ensures factual consistency by preventing the model from hallucinating numbers. The system leverages `drizzle-orm` to query a schema with 10 tables—including `appointments`, `clients`, and `professionals`—and is protected by rate limiting and plan-based access control. Three core tools power the assistant: `get_stats`, `get_upcoming`, and `get_no_show_clients`, each mapped to specific analytical intents.
+Operating as a specialized LLM gateway, the assistant layer processes incoming message threads while enforcing strict authorization, subscription tier checks, and user-specific throttling. The underlying storage schema provides necessary context via tables like `appointments`, `clients`, `clientNotes`, `recurringSchedules`, `reviews`, `messages`, `notifications`, `follows`, `availability`, `professionals`, and `agentMetrics`. To protect downstream AI provider limits and control platform costs, the chat route uses a rate-limiting prefix `rl:ai-chat` restricted to `20` requests per `1` hour window per authenticated user. Furthermore, feature availability is gated by the professional's subscription plan, which includes `free` ($0), `basic` ($39, using env var `STRIPE_BASIC_PRICE_ID`), `pro` ($79, using env var `STRIPE_PRO_PRICE_ID`), and `premium` ($149, using env var `STRIPE_PREMIUM_PRICE_ID`), requiring `pro` or `premium` status to access the assistant feature.
 
-The `/api/ai/chat` endpoint handles all interactions, enforcing authentication via `getUser()` and authorization through `canUseFeature()`, which restricts access to Pro and Premium plans. Rate limiting is applied per user ID using `getAiChatLimiter()`, allowing 20 requests per hour—configured in the `rateLimits` object under `aichat`. The LLM backend is Groq’s `llama-3.3-70b-versatile`, chosen for low-latency function calling.
+## Chat Architecture and Tool Execution
 
-## Design decisions
+The route handler begins by validating the requesting session through `getUser()`. It then verifies rate limits using `getAiChatLimiter().limit(user.id)` and fetches professional records via `getProfessional(user.id)`. If the subscription plan check via `canUseFeature` fails, the route denies access with a plan restriction message. 
 
-The system uses a **two-call LLM pattern** to separate tool selection from response generation. This avoids inlining raw data into the first prompt, preserving token budget and reducing cost. Tool responses are injected as `tool`-role messages, ensuring the final LLM pass can synthesize results without reprocessing the full context.
+Once cleared, the request body supplies an array of user messages which are combined with a localized Portuguese `SYSTEM_PROMPT` emphasizing factual retrieval and Brazilian Real (BRL) currency formatting. The model is presented with three distinct tool definitions defined in `TOOLS`: `get_stats`, `get_upcoming`, and `get_no_show_clients`.
 
-Tool definitions are **intentionally narrow**, each serving a distinct query class. For example, `get_stats` handles aggregate trends, while `get_no_show_clients` is reserved for client-specific rankings. This prevents ambiguous tool routing and aligns with the system prompt’s explicit dispatch rules.
+When the initial chat completion invokes one or more tool functions, the router executes the corresponding database query helper:
+- `getStats` queries `appointments` over a six-month window, computing completion counts, cancellation rates, no-show ratios, and revenue converted from integer cents.
+- `getUpcoming` fetches timestamp-bounded appointments joined against the `clients` table, ordering results chronologically for the next seven days.
+- `getNoShowClients` groups `appointments` by client ID and name, applying a conditional SQL filter to rank frequent no-shows.
 
-Data fetching is **batched per time window**: `getStats()` retrieves all appointments from the last six months in one query, then computes monthly breakdowns in memory. This reduces database round-trips compared to one query per month, trading minimal memory overhead for significantly lower latency.
+After appending the serialized JSON results as tool response messages, a secondary completion call (`chatWithFallback`) generates the final Portuguese reply.
+
+## Design Decisions
+
+The decision to limit chat usage per authenticated user ID rather than client IP address prevents office or shared-NAT environments from exhausting shared quotas while preventing runaway frontend loops from a single account. 
+
+Tool schemas are explicitly declared to prevent hallucination. By instructing the model to rely exclusively on `get_stats`, `get_upcoming`, or `get_no_show_clients`, the application avoids fabricated appointment counts or revenue figures. Monetary values are stored as integers in the database (such as session pricing) and divided by `100` inside the helper functions before formatting, preventing floating-point rounding errors common in financial calculations.
 
 ## Potential improvements
 
-The `getStats()` function computes monthly aggregates client-side, but **moving this to SQL** would improve performance. For example, using `date_trunc('month', starts_at)` in a `GROUP BY` clause (via Drizzle’s `sql` template) could shift the work to PostgreSQL, reducing data transfer and simplifying logic.
-
-The `get_no_show_clients()` query lacks a minimum appointment threshold, potentially surfacing clients with 1 session and 1 no-show. Adding a `HAVING count(*) >= 2` clause would make the ranking more meaningful by filtering out statistically insignificant cases.
-
-The system prompt mandates strict output formatting for no-show responses, but **there’s no runtime validation** of the final reply. A malformed LLM output could break UX expectations. Wrapping the second LLM call in a retry loop with a stricter `response_format` or post-hoc parsing would increase robustness.
+- **Streaming Responses**: The current handler in `src/app/api/ai/chat/route.ts` awaits the full completion payload before returning an HTTP response via `ok()`. Adopting streaming completions would reduce perceived latency for multi-turn tool execution.
+- **Client-Side Tool Rendering**: The helper functions `get_upcoming` and `get_stats` return structured JSON data that is immediately flattened into text by the LLM. Exposing these payloads directly to the frontend interface in `src/app/api/ai/chat/route.ts` would enable interactive UI components like mini-calendars or financial charts.
+- **Tool Result Caching**: Repeated identical queries for `get_stats` within the same hourly rate-limit window execute heavy aggregate queries against the `appointments` table. Introducing a short-lived cache keyed by `professionalId` would reduce database load during rapid chat interactions.
 
 ## References
 
 - `src/app/api/ai/chat/route.ts`
-- `lib/db/schema.ts` (implicit via `appointments`, `clients`)
-- `lib/plan-guard.ts` (via `canUseFeature`)
